@@ -11,14 +11,11 @@ import logging
 from typing import Dict, List, Tuple
 
 import autograd.numpy as np
-from autograd import jacobian
 
 from ...constants import Curvature, DEFAULT_NEAR_ZERO
 from ..base import (
     ProblemData,
-    build_scipy_constraints,
-    is_simple_bound_constraint,
-    wrap_projection_constraint,
+    build_scipy_constraints as build_scipy_constraints,
 )
 from .node import BBNode
 

@@ -1,6 +1,6 @@
 [project]
 name = "nvxpy"
-version = "0.4.1"
+version = "0.5.0"
 description = "A Python DSL for simply and easily formulating and solving non-convex optimization problems."
 authors = [
     {name = "Landon Clark",email = "landonclark97@gmail.com"}
@@ -22,12 +22,6 @@ all = ["cyipopt", "knitro", "jax"]
 
 [tool.poetry]
 packages = [{include = "nvxpy", from = "src"}]
-
-[tool.poetry.extras]
-ipopt = ["cyipopt"]
-knitro = ["knitro"]
-jax = ["jax"]
-all = ["cyipopt", "knitro", "jax"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.4.0"

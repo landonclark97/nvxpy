@@ -12,29 +12,39 @@ NVXPY is not a solver, it uses solvers from other packages (such as SLSQP, IPOPT
 
 ## Features
 
-* Simple, concise, and math-inspired interface
-* Codegen compiler for efficient evaluation (85%-99% as fast as native Python)
-* Built-in Branch-and-Bound MINLP solver with discrete value constraints
+* Simple, concise, and math-inspired CVXPY-like interface
+* Flat-vector expression compiler (`compile=True`) and optional XLA-JIT JAX differentiation backend (`diff_backend="jax"`)
+* Symbolic `Parameter` objects for zero-recompilation repeated solves
+* Built-in Branch-and-Bound MINLP solver with Outer Approximation (`bb_assume_convex="auto"`), pure-MILP HiGHS fast-path, and discrete value constraints
+* Sign-aware curvature analysis (`Problem.is_convex`) and exact Hessians for `TRUST_CONSTR` and `IPOPT`
 * Graph constructs for clean MIP formulations (wraps [networkx](https://networkx.org/en/))
-* Handles gradients seamlessly, even for custom functions
+* Seamless automatic differentiation, including custom `@nvx.function` definitions
 
 
 ## Installation
 
-NVXPY can be installed from PyPi using:
+NVXPY can be installed from PyPI using:
 
 ```bash
 pip install nvxpy
 ```
 
-and has the following dependencies:
+Optional extras:
+
+```bash
+pip install "nvxpy[jax]"      # XLA-JIT JAX differentiation backend
+pip install "nvxpy[cyipopt]"  # IPOPT interior-point solver
+```
+
+Dependencies:
 
 * Python >= 3.11
 * NumPy >= 2.3
 * SciPy >= 1.15
 * Autograd >= 1.8
-* NetworkX >= 3.0
-* cyipopt (optional, for IPOPT solver)
+* NetworkX >= 3.6
+* JAX >= 0.4.25 (optional, for `diff_backend="jax"`)
+* cyipopt (optional, for `nvx.IPOPT`)
 
 ## Usage
 
@@ -149,13 +159,37 @@ Options:
 - `jac=callable` - User-provided Jacobian function
 
 
-### Compilation
+### Parameters (Repeated Solves Without Recompilation)
 
-Pass `compile=True` to `Problem` to compile expression trees into generated Python code, avoiding interpreter overhead on each evaluation:
+Use `nvx.Parameter` to update problem data across repeated solves (e.g., receding-horizon MPC or parameter sweeps) without rebuilding or recompiling the expression graph:
 
 ```python
+import numpy as np
+import nvxpy as nvx
+
+x = nvx.Variable((3,), name="x")
+target = nvx.Parameter((3,), value=[1.0, 2.0, 3.0])
+
+prob = nvx.Problem(nvx.Minimize(nvx.norm(x - target) ** 2), [x >= 0], compile=True)
+prob.solve(solver=nvx.SLSQP)
+
+# Update the parameter and re-solve the same compiled problem
+target.value = [4.0, 0.5, 2.0]
+prob.solve(solver=nvx.SLSQP)
+```
+
+### Compilation & JAX Backend
+
+Pass `compile=True` to compile expression trees into flat-vector Python functions with Common Subexpression Elimination (CSE), or `diff_backend="jax"` (requires `nvxpy[jax]`) for XLA-JIT compiled values, gradients, Jacobians, and exact Hessians:
+
+```python
+# Flat-vector Python codegen (Autograd)
 prob = nvx.Problem(nvx.Minimize(obj), constraints, compile=True)
 prob.solve(solver=nvx.SLSQP)
+
+# XLA-JIT differentiation (JAX)
+prob_jax = nvx.Problem(nvx.Minimize(obj), constraints, diff_backend="jax")
+prob_jax.solve(solver=nvx.TRUST_CONSTR)
 ```
 
 
@@ -212,9 +246,9 @@ prob.solve(solver=nvx.SLSQP)
 
 NVXPY is in active development. Current limitations:
 
-* Branch-and-Bound solver is basic and may struggle with large problems
-* Limited set of atomic operations
-* Some edge cases may be untested
+* For non-convex MINLPs, the built-in Branch-and-Bound solver relies on local NLP node solves and does not certify global optimality (for convex MINLPs, `bb_assume_convex="auto"` enables Outer Approximation with global bounds)
+* Very large sparse problems may benefit from specialized modeling frameworks with native sparse Hessian assembly
+* Some solver-specific edge cases remain experimental
 
 
 ## Development
