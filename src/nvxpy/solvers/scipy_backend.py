@@ -116,8 +116,10 @@ class ScipyBackend:
         use_hessian_opt = options.pop("use_hessian", None)
 
         is_trust_constr = method == "trust-constr"
+        default_tc_hess = not uses_projection(problem_data)
         uses_hessian = (method in self.HESSIAN_METHODS) or (
-            is_trust_constr and (use_hessian_opt is None or bool(use_hessian_opt))
+            is_trust_constr
+            and (default_tc_hess if use_hessian_opt is None else bool(use_hessian_opt))
         )
 
         hess_func = None

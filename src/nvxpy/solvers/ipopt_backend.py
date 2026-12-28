@@ -141,9 +141,11 @@ class IpoptBackend:
             else np.array([])
         )
 
-        # Exact Lagrangian Hessian (enabled by default unless user disables it
-        # or explicitly requests limited-memory BFGS)
-        use_hessian = bool(solver_options.get("use_hessian", True))
+        # Exact Lagrangian Hessian (enabled by default unless projection
+        # constraints are present—whose ||x - proj(x)|| distance has a singular
+        # Hessian on the target manifold—or the user disables it).
+        default_use_hessian = not uses_projection(problem_data)
+        use_hessian = bool(solver_options.get("use_hessian", default_use_hessian))
         if solver_options.get("hessian_approximation") == "limited-memory":
             use_hessian = False
 

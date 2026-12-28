@@ -169,3 +169,20 @@ class TestExactHessians:
         )
         with pytest.warns(UserWarning, match="presolve=True is not supported"):
             gprob.solve(solver=nvx.DIFF_EVOLUTION, presolve=True, solver_options={"maxiter": 10})
+
+    def test_projection_constraint_falls_back_from_exact_hessian(self):
+        from nvxpy.sets.special_orthogonal import SO
+
+        R = nvx.Variable(shape=(2, 2), name="R_tc_proj")
+        R.value = np.array([[0.9, -0.1], [0.1, 0.9]])
+        theta = np.pi / 4
+        target = np.array(
+            [[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]]
+        )
+        prob = nvx.Problem(
+            nvx.Minimize(nvx.norm(R - target, ord="fro")),
+            [R ^ SO(2)],
+        )
+        res = prob.solve(solver=nvx.TRUST_CONSTR)
+        assert res.status in (nvx.SolverStatus.OPTIMAL, nvx.SolverStatus.SUBOPTIMAL)
+        assert np.allclose(R.value.T @ R.value, np.eye(2), atol=1e-2)
