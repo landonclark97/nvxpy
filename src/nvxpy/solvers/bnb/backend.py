@@ -146,6 +146,9 @@ class BranchAndBoundBackend:
         use_heuristics = bool(
             _pop_option(options, "bb_use_heuristics", "use_heuristics", True)
         )
+        use_milp_fastpath = bool(
+            _pop_option(options, "bb_use_milp_fastpath", "use_milp_fastpath", True)
+        )
         strong_limit = int(
             _pop_option(options, "bb_strong_branch_limit", "strong_limit", 5)
         )
@@ -226,6 +229,31 @@ class BranchAndBoundBackend:
 
         incumbent_x: np.ndarray | None = None
         incumbent_obj = float("inf")
+
+        # ---------------------------------------------------------------------
+        # Pure MILP Fast-Path (linear objective + all affine constraints -> HiGHS)
+        # ---------------------------------------------------------------------
+        is_pure_milp = (
+            use_milp_fastpath
+            and problem_data.objective_curvature in (Curvature.CONSTANT, Curvature.AFFINE)
+            and all("_affine_A" in c and "_affine_b" in c for c in cons)
+        )
+        if is_pure_milp:
+            milp_res = self._solve_pure_milp(
+                problem_data=problem_data,
+                obj_func=obj_func,
+                obj_grad=obj_grad,
+                cons=cons,
+                int_indices=int_indices,
+                initial_var_bounds=initial_var_bounds,
+                max_time=max_time,
+                start_time=start_time,
+                setup_time=setup_time,
+                stats=stats,
+                verbose=verbose,
+            )
+            if milp_res is not None:
+                return milp_res
 
         # ---------------------------------------------------------------------
         # Convex Outer Approximation (OA) MILP Master + Fixed-Integer NLP Loop
@@ -551,7 +579,13 @@ class BranchAndBoundBackend:
             stats.gap = 0.0
 
         if incumbent_x is None:
-            status = SolverStatus.INFEASIBLE
+            # Only certify INFEASIBLE if the entire tree was exhausted without failures;
+            # if stopped early by node/time limits with open nodes left, report MAX_ITERATIONS.
+            status = (
+                SolverStatus.MAX_ITERATIONS
+                if open_nodes
+                else SolverStatus.INFEASIBLE
+            )
             x_sol = problem_data.x0
         else:
             gap_abs = (
@@ -592,6 +626,126 @@ class BranchAndBoundBackend:
             stats=stats,
             incumbent_obj=incumbent_obj if incumbent_x is not None else None,
         )
+
+    def _solve_pure_milp(
+        self,
+        problem_data: ProblemData,
+        obj_func: Callable,
+        obj_grad: Callable,
+        cons: List[Dict],
+        int_indices: List[int],
+        initial_var_bounds: Dict[int, Tuple[float, float]],
+        max_time: float,
+        start_time: float,
+        setup_time: float,
+        stats: BBStats,
+        verbose: bool,
+    ) -> SolverResult | None:
+        """Solve a pure linear MIP directly via SciPy's HiGHS MILP solver."""
+        from scipy.optimize import Bounds, LinearConstraint, milp
+
+        x0 = np.asarray(problem_data.x0, dtype=float)
+        n_vars = len(x0)
+
+        try:
+            c = np.asarray(obj_grad(x0), dtype=float).ravel()
+            f0 = obj_func(x0)
+            f0_scalar = float(f0.item()) if hasattr(f0, "item") else float(np.ravel(f0)[0])
+            c0 = f0_scalar - float(np.dot(c, x0))
+            if not (len(c) == n_vars and np.all(np.isfinite(c)) and np.isfinite(c0)):
+                return None
+        except Exception as e:
+            logger.debug(f"Pure MILP gradient extraction failed, falling back to B&B: {e}")
+            return None
+
+        lb = np.full(n_vars, -np.inf, dtype=float)
+        ub = np.full(n_vars, np.inf, dtype=float)
+        for idx, (lo, hi) in initial_var_bounds.items():
+            if lo is not None and np.isfinite(lo):
+                lb[idx] = float(lo)
+            if hi is not None and np.isfinite(hi):
+                ub[idx] = float(hi)
+
+        integrality = np.zeros(n_vars, dtype=int)
+        for idx in int_indices:
+            integrality[idx] = 1
+
+        A_rows: List[np.ndarray] = []
+        b_lo: List[float] = []
+        b_hi: List[float] = []
+        for con in cons:
+            A_mat = con["_affine_A"]
+            b_vec = con["_affine_b"]
+            is_eq = con["type"] == "eq"
+            for i in range(A_mat.shape[0]):
+                A_rows.append(A_mat[i])
+                rhs = -float(b_vec[i])
+                b_lo.append(rhs)
+                b_hi.append(rhs if is_eq else np.inf)
+
+        constraints = (
+            LinearConstraint(np.asarray(A_rows, dtype=float), b_lo, b_hi)
+            if A_rows
+            else None
+        )
+
+        try:
+            res = milp(
+                c=c,
+                constraints=constraints,
+                integrality=integrality,
+                bounds=Bounds(lb, ub),
+                options={"time_limit": max_time, "disp": False},
+            )
+        except Exception as e:
+            logger.debug(f"Pure MILP HiGHS solve failed, falling back to B&B: {e}")
+            return None
+
+        solve_time = time.time() - start_time
+        stats.nodes_explored = 1
+
+        if res.success and res.x is not None:
+            x_sol = np.asarray(res.x, dtype=float)
+            obj_val = float(np.dot(c, x_sol) + c0)
+            stats.best_bound = obj_val
+            stats.gap = 0.0
+            if verbose:
+                logger.info(
+                    f"Pure MILP solved directly via HiGHS in {solve_time * 1000:.1f} ms "
+                    f"(obj={obj_val:.6e})"
+                )
+            return self._build_result(
+                x_sol=x_sol,
+                status=SolverStatus.OPTIMAL,
+                solver_name="B&B-MILP(HiGHS)",
+                solve_time=solve_time,
+                setup_time=setup_time,
+                stats=stats,
+                incumbent_obj=obj_val,
+            )
+
+        # SciPy milp status codes: 2 = infeasible, 3 = unbounded, 1 = time/iter limit
+        if res.status == 2:
+            return self._build_result(
+                x_sol=problem_data.x0,
+                status=SolverStatus.INFEASIBLE,
+                solver_name="B&B-MILP(HiGHS)",
+                solve_time=solve_time,
+                setup_time=setup_time,
+                stats=stats,
+                incumbent_obj=None,
+            )
+        if res.status == 3:
+            return self._build_result(
+                x_sol=problem_data.x0,
+                status=SolverStatus.UNBOUNDED,
+                solver_name="B&B-MILP(HiGHS)",
+                solve_time=solve_time,
+                setup_time=setup_time,
+                stats=stats,
+                incumbent_obj=None,
+            )
+        return None
 
     def _run_outer_approximation(
         self,

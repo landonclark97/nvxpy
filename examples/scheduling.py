@@ -108,7 +108,7 @@ result = prob.solve(
     solver_options={
         "bb_max_nodes": 300,
         "bb_verbose": True,
-        "bb_method": "hybrid",
+        "bb_node_selection": "hybrid",
     },
 )
 

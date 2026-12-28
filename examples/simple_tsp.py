@@ -83,7 +83,7 @@ print(f"\nProblem: {NUM_NODES} nodes, {len(edge_vars)} edge variables")
 print("Solving...")
 
 prob = Problem(Minimize(objective), constraints, compile=True)
-result = prob.solve(solver=nvx.BNB, solver_options={"outlev": 6})
+result = prob.solve(solver=nvx.BNB)
 
 print(f"\nResult status: {result.status}")
 

@@ -830,3 +830,36 @@ def test_bnb_legacy_unprefixed_option_aliases():
         solver_options={"max_nodes": 3, "use_heuristics": False},
     )
     assert result.raw_result["bb_stats"].nodes_explored <= 3
+
+
+def test_bnb_pure_milp_fastpath():
+    """Pure linear MIPs are automatically solved to global optimality via HiGHS."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(5,), binary=True, name="x")
+    x.value = np.zeros(5)
+    vals = [10, 6, 14, 7, 3]
+    wts = [5, 3, 7, 4, 2]
+    prob = Problem(
+        nvx.Maximize(sum(vals[i] * x[i] for i in range(5))),
+        [sum(wts[i] * x[i] for i in range(5)) <= 15],
+    )
+    result = prob.solve(solver=nvx.BNB)
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert "HiGHS" in result.stats.solver_name
+    assert np.isclose(result.raw_result["incumbent_obj"], -30.0)
+
+
+def test_bnb_max_nodes_no_incumbent_returns_max_iterations():
+    """Hitting max_nodes before finding an incumbent returns MAX_ITERATIONS, not INFEASIBLE."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(3,), integer=True, name="x")
+    x.value = np.zeros(3)
+    prob = Problem(
+        Minimize((x[0] - 2.4) ** 2 + (x[1] - 3.6) ** 2 + (x[2] - 1.5) ** 2),
+        [x >= 0, x <= 6, nvx.sum(x) <= 7],
+    )
+    result = prob.solve(
+        solver=nvx.BNB,
+        solver_options={"bb_max_nodes": 1, "bb_use_heuristics": False},
+    )
+    assert result.status == nvx.SolverStatus.MAX_ITERATIONS

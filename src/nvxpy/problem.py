@@ -454,6 +454,11 @@ class Problem:
             group_indices = list(range(start, end))
             sos1_groups.append(group_indices)
 
+        try:
+            obj_curvature = getattr(self.objective.expr, "curvature", None)
+        except Exception:
+            obj_curvature = None
+
         # Build ProblemData with ready-to-use callables
         problem_data = ProblemData(
             x0=x0,
@@ -471,6 +476,7 @@ class Problem:
             setup_time=self._setup_time,
             constraints=self.constraints,
             sos1_groups=sos1_groups if sos1_groups else None,
+            objective_curvature=obj_curvature,
         )
 
         # Auto-select solver if not specified

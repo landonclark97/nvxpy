@@ -93,6 +93,8 @@ class ProblemData:
     # SOS1 groups: each group is a list of variable indices that must sum to 1
     # Used by rounding heuristics to maintain feasibility when rounding indicators
     sos1_groups: List[List[int]] | None = None
+    # Curvature of the objective expression (CONSTANT, AFFINE, CONVEX, etc.)
+    objective_curvature: Curvature | None = None
 
     def unpack(self, x: Sequence[float]) -> Dict[str, ArrayLike]:
         if isinstance(x, anp.ndarray):

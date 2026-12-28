@@ -215,24 +215,33 @@ class Expr(BaseExpr):
 
         elif self.op == "mul":
             if left == C.CONSTANT:
-                if all([left_val >= 0]):
+                if right in (C.CONSTANT, C.AFFINE):
                     return right
-                elif all([left_val < 0]):
+                arr = np.asarray(left_val)
+                if np.all(arr >= 0):
+                    return right
+                elif np.all(arr <= 0):
                     return negate_curvature(right)
             elif right == C.CONSTANT:
-                if all([right_val >= 0]):
+                if left in (C.CONSTANT, C.AFFINE):
                     return left
-                elif all([right_val < 0]):
+                arr = np.asarray(right_val)
+                if np.all(arr >= 0):
+                    return left
+                elif np.all(arr <= 0):
                     return negate_curvature(left)
             return C.UNKNOWN
 
         elif self.op == "div":
-            if right == C.CONSTANT and all([right_val >= 0]):
-                return left
-            elif right == C.CONSTANT and all([right_val < 0]):
-                return negate_curvature(left)
-            else:
-                return C.UNKNOWN
+            if right == C.CONSTANT:
+                if left in (C.CONSTANT, C.AFFINE):
+                    return left
+                arr = np.asarray(right_val)
+                if np.all(arr >= 0):
+                    return left
+                elif np.all(arr <= 0):
+                    return negate_curvature(left)
+            return C.UNKNOWN
 
         elif self.op == "pow":
             if right == C.CONSTANT:
