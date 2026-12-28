@@ -2,18 +2,26 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..constants import Curvature as C
-from ..expression import BaseExpr, Expr, expr_curvature
+from ..constants import Curvature as C, Sign as S
+from ..expression import BaseExpr, Expr, expr_curvature, expr_sign
 
 
 class Atom(Expr):
     """Base class for atomic functions in NVXPY.
 
-    Handles universal constant curvature short-circuiting and default elementwise
-    shape propagation. Subclasses override `_atom_curvature(left, right)` only
-    when their curvature differs from `UNKNOWN`, and override `shape` only when
-    they are not elementwise unary functions.
+    Handles universal constant curvature short-circuiting, sign propagation,
+    and default elementwise shape propagation.
     """
+
+    @property
+    def sign(self) -> S:
+        left = expr_sign(self.left)
+        right = expr_sign(self.right) if self.right is not None else None
+        return self._atom_sign(left, right)
+
+    def _atom_sign(self, left: S, right: S | None = None) -> S:
+        """Sign of atom output (default: UNKNOWN)."""
+        return S.UNKNOWN
 
     @property
     def curvature(self) -> C:

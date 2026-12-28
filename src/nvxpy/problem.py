@@ -6,9 +6,9 @@ from typing import Callable, Dict, List, Tuple
 import autograd.numpy as np
 from autograd import grad, jacobian
 
-from .constants import Solver, DEFAULT_PROJECTION_TOL
-from .parser import collect_vars, eval_expression
-from .compiler import compile_to_function
+from .constants import Curvature, Solver, DEFAULT_PROJECTION_TOL
+from .parser import collect_params, collect_vars, eval_expression
+from .compiler import compile_to_flat_function
 from .constraint import Constraint
 from .sets.discrete_set import DiscreteSet, DiscreteRanges
 from .solvers import ConstraintFn, ProblemData, get_solver_backend
@@ -30,11 +30,19 @@ class Problem:
     """An optimization problem with objective and constraints."""
 
     def __init__(
-        self, objective: Minimize | Maximize, constraints=None, compile: bool = False
+        self,
+        objective: Minimize | Maximize,
+        constraints=None,
+        compile: bool = False,
+        diff_backend: str = "autograd",
     ):
         if not isinstance(objective, (Minimize, Maximize)):
             raise TypeError(
                 f"Objective must be Minimize or Maximize, got {type(objective).__name__}"
+            )
+        if diff_backend not in ("autograd", "jax"):
+            raise ValueError(
+                f"diff_backend must be 'autograd' or 'jax', got {diff_backend!r}"
             )
 
         start_setup_time = time.time()
@@ -63,14 +71,23 @@ class Problem:
             collect_vars(c.left, all_vars)
             collect_vars(c.right, all_vars)
 
-        # Deduplicate variables before collecting their embedded constraints
+        # Deduplicate variables before collecting their embedded constraints,
+        # rejecting distinct Variable instances that collide on the same name.
         self.vars = []
+        seen_vars: Dict[str, Variable] = {}
         for v in all_vars:
-            if v.name not in self.var_shapes:
-                self.var_shapes[v.name] = v.shape
-                self.var_slices[v.name] = (self.total_size, self.total_size + v.size)
-                self.total_size += v.size
-                self.vars.append(v)
+            if v.name in seen_vars:
+                if seen_vars[v.name] is not v:
+                    raise ValueError(
+                        f"Duplicate variable name '{v.name}' used by distinct Variable instances. "
+                        "Give each variable a unique name."
+                    )
+                continue
+            seen_vars[v.name] = v
+            self.var_shapes[v.name] = v.shape
+            self.var_slices[v.name] = (self.total_size, self.total_size + v.size)
+            self.total_size += v.size
+            self.vars.append(v)
 
         # Now collect embedded constraints from unique variables only
         variable_constraints = []
@@ -78,12 +95,28 @@ class Problem:
             variable_constraints.extend(v.constraints)
         self.constraints += variable_constraints
 
+        # Collect unique Parameter instances so solve() can validate they are assigned
+        all_params = []
+        collect_params(objective.expr, all_params)
+        for c in self.constraints:
+            collect_params(c.left, all_params)
+            collect_params(c.right, all_params)
+        seen_param_ids = set()
+        self._params = []
+        for p in all_params:
+            if id(p) not in seen_param_ids:
+                seen_param_ids.add(id(p))
+                self._params.append(p)
+
         self.status = None
         self.solver_stats = None
 
         # Build callables for objective and constraints (with pre-computed gradients)
         self._compile = compile
-        self._objective_fn, self._objective_grad = self._build_objective_fn()
+        self._diff_backend = diff_backend
+        self._objective_fn, self._objective_grad, self._objective_hess = (
+            self._build_objective_fn()
+        )
         self._constraint_fns = self._build_constraint_fns()
 
         self._setup_time = time.time() - start_setup_time
@@ -293,13 +326,26 @@ class Problem:
 
     def _build_objective_fn(
         self,
-    ) -> Tuple[Callable[[np.ndarray], float], Callable[[np.ndarray], np.ndarray]]:
-        """Build objective function and gradient: flat x -> scalar, flat x -> gradient."""
+    ) -> Tuple[
+        Callable[[np.ndarray], float],
+        Callable[[np.ndarray], np.ndarray],
+        Callable[[np.ndarray], np.ndarray] | None,
+    ]:
+        """Build objective function, gradient, and optional Hessian."""
+        if self._diff_backend == "jax":
+            from .jax_backend import build_jax_objective
+
+            return build_jax_objective(
+                self.objective.expr, self.var_slices, self.var_shapes
+            )
+
         if self._compile:
-            compiled = compile_to_function(self.objective.expr)
+            compiled = compile_to_flat_function(
+                self.objective.expr, self.var_slices, self.var_shapes
+            )
 
             def obj_fn(x):
-                return compiled(self._unpack(x))
+                return compiled(x)
         else:
             expr = self.objective.expr
 
@@ -308,22 +354,46 @@ class Problem:
 
         # Pre-compute gradient function once
         obj_grad = grad(obj_fn)
-        return obj_fn, obj_grad
+        return obj_fn, obj_grad, None
 
     def _build_constraint_fns(self) -> List[ConstraintFn]:
         """Build constraint functions: each takes flat x -> residual array."""
         constraint_fns = []
 
+        if self._diff_backend == "jax":
+            from .jax_backend import build_jax_constraint
+
+            for c in self.constraints:
+                con_fn, con_jac, con_hess = build_jax_constraint(
+                    c.left, c.right, c.op, self.var_slices, self.var_shapes
+                )
+                con_type = "eq" if c.op == "==" else "ineq"
+                con_curvature = getattr(c, "curvature", None)
+                constraint_fns.append(
+                    ConstraintFn(
+                        fun=con_fn,
+                        type=con_type,
+                        op=c.op,
+                        jac=con_jac,
+                        hess=con_hess,
+                        curvature=con_curvature,
+                    )
+                )
+            return constraint_fns
+
         for c in self.constraints:
             if self._compile:
-                left_fn = compile_to_function(c.left)
-                right_fn = compile_to_function(c.right)
+                left_fn = compile_to_flat_function(
+                    c.left, self.var_slices, self.var_shapes
+                )
+                right_fn = compile_to_flat_function(
+                    c.right, self.var_slices, self.var_shapes
+                )
 
                 def make_fn(lf=left_fn, rf=right_fn, op=c.op):
                     def con_fn(x):
-                        var_dict = self._unpack(x)
-                        lval = lf(var_dict)
-                        rval = rf(var_dict)
+                        lval = lf(x)
+                        rval = rf(x)
                         return self._constraint_residual(lval, rval, op)
 
                     return con_fn
@@ -382,6 +452,24 @@ class Problem:
 
         return np.ravel(res)
 
+    @property
+    def is_convex(self) -> bool:
+        """Return True if the objective and all constraints are provably convex."""
+        convex_curvs = (Curvature.CONSTANT, Curvature.AFFINE, Curvature.CONVEX)
+        try:
+            obj_curv = getattr(self.objective.expr, "curvature", None)
+        except Exception:
+            return False
+        if obj_curv not in convex_curvs:
+            return False
+        for c in self.constraints:
+            try:
+                if c.curvature not in convex_curvs:
+                    return False
+            except Exception:
+                return False
+        return True
+
     def _has_discrete_constraints(self) -> bool:
         """Check if any constraint involves discrete sets that weren't reformulated."""
         # Both DiscreteSet and DiscreteRanges constraints are now reformulated
@@ -436,6 +524,10 @@ class Problem:
         if p_maxiter <= 0:
             raise ValueError(f"p_maxiter must be positive, got {p_maxiter}")
 
+        # Validate all Parameters have values assigned before solving
+        for p in self._params:
+            p._require_value()
+
         # Build x0 from current variable values
         x0 = np.zeros(self.total_size)
         for v in self.vars:
@@ -477,6 +569,8 @@ class Problem:
             constraints=self.constraints,
             sos1_groups=sos1_groups if sos1_groups else None,
             objective_curvature=obj_curvature,
+            is_convex=self.is_convex,
+            objective_hess=self._objective_hess,
         )
 
         # Auto-select solver if not specified

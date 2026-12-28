@@ -17,7 +17,8 @@ dependencies = [
 [project.optional-dependencies]
 knitro = ["knitro (>=15.0.1,<16.0.0)"]
 cyipopt = ["cyipopt (>=1.6.1,<2.0.0)"]
-all = ["cyipopt", "knitro"]
+jax = ["jax (>=0.4.25)"]
+all = ["cyipopt", "knitro", "jax"]
 
 [tool.poetry]
 packages = [{include = "nvxpy", from = "src"}]
@@ -25,7 +26,8 @@ packages = [{include = "nvxpy", from = "src"}]
 [tool.poetry.extras]
 ipopt = ["cyipopt"]
 knitro = ["knitro"]
-all = ["cyipopt", "knitro"]
+jax = ["jax"]
+all = ["cyipopt", "knitro", "jax"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = "^8.4.0"

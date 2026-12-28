@@ -1,5 +1,6 @@
 __all__ = [
     "Variable",
+    "Parameter",
     "Constraint",
     "Set",
     "Expr",
@@ -54,6 +55,12 @@ __all__ = [
     "cos",
     "logdet",
     "PolarDecomposition",
+    "quad_form",
+    "log_sum_exp",
+    "huber",
+    "hstack",
+    "vstack",
+    "reshape",
     "Function",
     "function",
     "Graph",
@@ -63,14 +70,17 @@ __all__ = [
     "DiscreteSet",
     "DiscreteRanges",
     "SolverStatus",
+    "Curvature",
+    "Sign",
 ]
 
 from .variable import Variable, reset_variable_ids as reset_variable_ids
+from .parameter import Parameter, reset_parameter_ids as reset_parameter_ids
 from .constraint import Constraint
 from .set import Set
 from .expression import Expr
 from .problem import Problem, Maximize, Minimize
-from .constants import Solver, Curvature
+from .constants import Solver, Curvature, Sign
 from .solvers import SolverStatus
 
 # Gradient-free solvers
@@ -126,6 +136,12 @@ from .atoms import (
     sqrt,
     logdet,
     PolarDecomposition,
+    quad_form,
+    log_sum_exp,
+    huber,
+    hstack,
+    vstack,
+    reshape,
 )
 from .atoms import sin, cos
 from .constructs import Function, function, Graph, DiGraph

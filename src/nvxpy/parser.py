@@ -5,8 +5,28 @@ from typing import Any, Iterable
 import autograd.numpy as np
 
 from .expression import Expr, ExprLike
+from .parameter import Parameter
 from .variable import Variable
 from .constructs.function import FunctionExpr
+
+
+def collect_params(expr: ExprLike, params: list[Parameter]) -> None:
+    """Recursively collect all Parameter instances from an expression tree."""
+    if isinstance(expr, Parameter):
+        params.append(expr)
+    elif isinstance(expr, FunctionExpr):
+        for arg in expr.args:
+            collect_params(arg, params)
+    elif isinstance(expr, Expr):
+        collect_params(expr.left, params)
+        if expr.right is not None:
+            collect_params(expr.right, params)
+    elif isinstance(expr, dict):
+        for v in expr.values():
+            collect_params(v, params)
+    elif isinstance(expr, Iterable) and not isinstance(expr, np.ndarray):
+        for e in expr:
+            collect_params(e, params)
 
 
 def collect_vars(expr: ExprLike, vars: list[Variable]) -> None:
@@ -37,6 +57,9 @@ def eval_expression(
             return expr.value
         else:
             return var_dict[expr.name]
+
+    elif isinstance(expr, Parameter):
+        return expr._require_value()
 
     elif isinstance(expr, FunctionExpr):
         args = []

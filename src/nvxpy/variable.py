@@ -5,7 +5,7 @@ import autograd.numpy as np
 
 from .expression import BaseExpr
 from .constraint import Constraint
-from .constants import Curvature as C
+from .constants import Curvature as C, Sign as S
 
 # Thread-local storage for variable ID counter
 _thread_local = threading.local()
@@ -106,6 +106,8 @@ class Variable(BaseExpr):
 
         self.is_integer = bool(integer) or bool(binary)
         self.is_binary = bool(binary)
+        self._is_pos = bool(pos) or bool(binary)
+        self._is_neg = bool(neg)
 
     @property
     def value(self):
@@ -124,8 +126,16 @@ class Variable(BaseExpr):
         return f"Var({self.name}, shape={self.shape})"
 
     def __hash__(self) -> int:
-        return hash(str(self))
+        return hash(self._id)
 
     @property
     def curvature(self):
         return C.AFFINE
+
+    @property
+    def sign(self) -> S:
+        if self._is_pos:
+            return S.NONNEG
+        if self._is_neg:
+            return S.NONPOS
+        return S.UNKNOWN

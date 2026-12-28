@@ -62,3 +62,10 @@ class Curvature(Enum):
     CONVEX = auto()
     CONCAVE = auto()
     UNKNOWN = auto()
+
+
+class Sign(Enum):
+    ZERO = auto()
+    NONNEG = auto()
+    NONPOS = auto()
+    UNKNOWN = auto()

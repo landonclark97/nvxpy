@@ -16,6 +16,12 @@ __all__ = [
     "sqrt",
     "sin",
     "cos",
+    "quad_form",
+    "log_sum_exp",
+    "huber",
+    "hstack",
+    "vstack",
+    "reshape",
 ]
 
 from .base import Atom
@@ -35,3 +41,8 @@ from .exp import exp
 from .sqrt import sqrt
 from .sin import sin
 from .cos import cos
+from .quad_form import quad_form
+from .log_sum_exp import log_sum_exp
+from .huber import huber
+from .stack import hstack, vstack
+from .reshape import reshape

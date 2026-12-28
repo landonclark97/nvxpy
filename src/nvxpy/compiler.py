@@ -96,6 +96,7 @@ from dataclasses import dataclass, field
 import autograd.numpy as np
 
 from .expression import Expr
+from .parameter import Parameter
 from .variable import Variable
 from .constructs.function import FunctionExpr
 
@@ -129,6 +130,7 @@ class CompiledExpression:
     var_indices: Dict[str, int]  # Map variable names to slot indices
     result_idx: int  # Index of final result
     num_slots: int  # Total number of temporary slots needed
+    param_slots: List[Tuple[int, Parameter]] = field(default_factory=list)
 
     # Pre-allocated workspace (created on first eval, reused)
     _workspace: List | None = field(default=None, repr=False)
@@ -165,6 +167,7 @@ class ExpressionCompiler:
         self.expr_to_slot: Dict[int, int] = {}  # expr id -> slot index
         self.var_indices: Dict[str, int] = {}  # var name -> slot index
         self.var_objects: Dict[str, Variable] = {}  # var name -> Variable object
+        self.param_slots: List[Tuple[int, Parameter]] = []  # (slot, Parameter)
 
     def _alloc_slot(self) -> int:
         """Allocate a new slot for intermediate results."""
@@ -179,6 +182,7 @@ class ExpressionCompiler:
         self.expr_to_slot = {}
         self.var_indices = {}
         self.var_objects = {}
+        self.param_slots = []
 
         result_idx = self._compile_node(expr)
 
@@ -187,6 +191,7 @@ class ExpressionCompiler:
             var_indices=self.var_indices,
             result_idx=result_idx,
             num_slots=self.slot_counter,
+            param_slots=self.param_slots,
         )
 
     def _compile_node(self, expr) -> int:
@@ -206,6 +211,13 @@ class ExpressionCompiler:
                 self.var_indices[expr.name] = slot
                 self.var_objects[expr.name] = expr
             return self.var_indices[expr.name]
+
+        elif isinstance(expr, Parameter):
+            # Parameters get their own slots, read live from expr._require_value()
+            slot = self._alloc_slot()
+            self.param_slots.append((slot, expr))
+            self.expr_to_slot[expr_id] = slot
+            return slot
 
         elif isinstance(expr, FunctionExpr):
             # Compile all function arguments
@@ -375,6 +387,10 @@ def eval_compiled(
     for name, slot in compiled.var_indices.items():
         workspace[slot] = var_dict[name]
 
+    # Load live parameter values into their slots
+    for slot, param in compiled.param_slots:
+        workspace[slot] = param._require_value()
+
     # Execute operations sequentially
     for op in compiled.ops:
         # Get left operand
@@ -469,6 +485,8 @@ class CodegenCompiler:
         self.atom_counter = 0
         self.funcs: Dict[str, Tuple[Callable, Dict]] = {}
         self.func_counter = 0
+        self.params: List[Parameter] = []
+        self.param_id_to_idx: Dict[int, int] = {}
 
     def _alloc_temp(self) -> str:
         """Allocate a new temporary variable name."""
@@ -515,23 +533,28 @@ class CodegenCompiler:
         self.atom_counter = 0
         self.funcs = {}
         self.func_counter = 0
+        self.params = []
+        self.param_id_to_idx = {}
 
         result_name = self._emit_node(expr)
 
-        # Build list of constants/atoms/funcs for direct indexing (faster than dict)
+        # Build list of constants/atoms/funcs/params for direct indexing (faster than dict)
         const_list = [self.constants[f"_c{i}"] for i in range(self.const_counter)]
         atom_list = [self.atoms[f"_atom{i}"] for i in range(self.atom_counter)]
         func_list = [self.funcs[f"_func{i}"] for i in range(self.func_counter)]
+        param_tuple = tuple(self.params)
 
-        # Build variable extraction code at start of function
+        # Build variable & live parameter extraction code at start of function
         var_extractions = []
         for i, name in enumerate(self.var_names):
             var_extractions.append(f"_v{i} = _vars['{name}']")
+        for i in range(len(self.params)):
+            var_extractions.append(f"_p{i} = _P[{i}]._require_value()")
 
         # Build the function with list indexing instead of dict lookups
         extraction_code = "\n    ".join(var_extractions) if var_extractions else "pass"
         func_body = "\n    ".join(self.code_lines)
-        func_code = f"""def _compiled_eval(_vars, _C, _A, _F):
+        func_code = f"""def _compiled_eval(_vars, _C, _A, _F, _P):
     {extraction_code}
     {func_body}
     return {result_name}
@@ -548,13 +571,88 @@ class CodegenCompiler:
         func_tuple = tuple(func_list)
 
         def compiled_eval(var_dict):
-            return inner_func(var_dict, const_tuple, atom_tuple, func_tuple)
+            return inner_func(var_dict, const_tuple, atom_tuple, func_tuple, param_tuple)
 
         # Store metadata for debugging
         compiled_eval._source = func_code
         compiled_eval._var_names = list(self.var_names)
 
         return compiled_eval
+
+    def compile_flat(
+        self,
+        expr,
+        var_slices: Dict[str, Tuple[int, int]],
+        var_shapes: Dict[str, Tuple[int, ...]],
+    ) -> Callable:
+        """
+        Compile an expression tree into a Python function taking a flat 1-D vector x.
+
+        Eliminates per-evaluation variable dictionary allocation (`_unpack`) by
+        slicing and reshaping only the variables referenced by this expression
+        directly from `_x`.
+        """
+        self.code_lines = []
+        self.temp_counter = 0
+        self.expr_to_temp = {}
+        self.var_names = []
+        self.var_name_to_idx = {}
+        self.constants = {}
+        self.const_counter = 0
+        self.atoms = {}
+        self.atom_counter = 0
+        self.funcs = {}
+        self.func_counter = 0
+        self.params = []
+        self.param_id_to_idx = {}
+
+        result_name = self._emit_node(expr)
+
+        const_tuple = tuple(
+            self.constants[f"_c{i}"] for i in range(self.const_counter)
+        )
+        atom_tuple = tuple(self.atoms[f"_atom{i}"] for i in range(self.atom_counter))
+        func_tuple = tuple(self.funcs[f"_func{i}"] for i in range(self.func_counter))
+        param_tuple = tuple(self.params)
+
+        var_extractions = []
+        for i, name in enumerate(self.var_names):
+            start, end = var_slices[name]
+            shape = var_shapes[name]
+            if not shape:
+                var_extractions.append(
+                    f"_v{i} = _x[{start}]"
+                    if end - start == 1
+                    else f"_v{i} = _x[{start}:{end}]"
+                )
+            elif len(shape) == 1 and shape[0] == end - start:
+                var_extractions.append(f"_v{i} = _x[{start}:{end}]")
+            else:
+                var_extractions.append(
+                    f"_v{i} = _x[{start}:{end}].reshape({shape!r})"
+                )
+        for i in range(len(self.params)):
+            var_extractions.append(f"_p{i} = _P[{i}]._require_value()")
+
+        extraction_code = "\n    ".join(var_extractions) if var_extractions else "pass"
+        func_body = "\n    ".join(self.code_lines)
+        func_code = f"""def _compiled_flat_eval(_x, _C, _A, _F, _P):
+    {extraction_code}
+    {func_body}
+    return {result_name}
+"""
+
+        local_ns = {}
+        exec(func_code, {"__builtins__": {}}, local_ns)
+        inner_func = local_ns["_compiled_flat_eval"]
+
+        def compiled_flat_eval(x):
+            return inner_func(x, const_tuple, atom_tuple, func_tuple, param_tuple)
+
+        compiled_flat_eval._source = func_code
+        compiled_flat_eval._var_names = list(self.var_names)
+
+        return compiled_flat_eval
 
     def _emit_node(self, expr) -> str:
         """
@@ -574,6 +672,17 @@ class CodegenCompiler:
             else:
                 var_idx = self.var_name_to_idx[expr.name]
             result = f"_v{var_idx}"
+            self.expr_to_temp[expr_id] = result
+            return result
+
+        elif isinstance(expr, Parameter):
+            if expr_id not in self.param_id_to_idx:
+                p_idx = len(self.params)
+                self.params.append(expr)
+                self.param_id_to_idx[expr_id] = p_idx
+            else:
+                p_idx = self.param_id_to_idx[expr_id]
+            result = f"_p{p_idx}"
             self.expr_to_temp[expr_id] = result
             return result
 
@@ -707,6 +816,16 @@ def compile_to_function(expr) -> Callable:
     """
     compiler = CodegenCompiler()
     return compiler.compile(expr)
+
+
+def compile_to_flat_function(
+    expr,
+    var_slices: Dict[str, Tuple[int, int]],
+    var_shapes: Dict[str, Tuple[int, ...]],
+) -> Callable:
+    """Compile an expression tree into a Python function taking a flat 1-D vector x."""
+    compiler = CodegenCompiler()
+    return compiler.compile_flat(expr, var_slices, var_shapes)
 
 
 # Cache for codegen-compiled functions

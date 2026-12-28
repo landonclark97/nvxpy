@@ -2,7 +2,7 @@ import autograd.numpy as np
 
 from .constraint import Constraint
 from .set import Set
-from .constants import Curvature as C
+from .constants import Curvature as C, Sign as S
 
 
 # Type alias for values that can be used with expressions
@@ -66,6 +66,15 @@ class BaseExpr:
 
     def flatten(self):
         return Expr("flatten", self)
+
+    def reshape(self, *shape):
+        from .atoms.reshape import reshape
+
+        if len(shape) == 1 and isinstance(shape[0], (tuple, list)):
+            target = shape[0]
+        else:
+            target = shape
+        return reshape(self, target)
 
     def __add__(self, other):
         return Expr("add", self, other)
@@ -133,6 +142,61 @@ class BaseExpr:
         return other.constrain(self)
 
 
+def _combine_signs(signs: set[S]) -> S:
+    """Combine a set of signs (e.g., elements of a sum or sequence)."""
+    if not signs or signs <= {S.ZERO}:
+        return S.ZERO
+    if signs <= {S.ZERO, S.NONNEG}:
+        return S.NONNEG
+    if signs <= {S.ZERO, S.NONPOS}:
+        return S.NONPOS
+    return S.UNKNOWN
+
+
+def _negate_sign(sign: S) -> S:
+    if sign == S.NONNEG:
+        return S.NONPOS
+    if sign == S.NONPOS:
+        return S.NONNEG
+    return sign
+
+
+def expr_sign(obj) -> S:
+    """Return the sign of any Expr, Variable, Parameter, sequence, or raw constant."""
+    if isinstance(obj, BaseExpr):
+        return obj.sign
+    if isinstance(obj, (list, tuple)):
+        return _combine_signs({expr_sign(item) for item in obj})
+    try:
+        arr = np.asarray(obj)
+        if arr.size == 0:
+            return S.ZERO
+        if np.all(arr == 0):
+            return S.ZERO
+        if np.all(arr >= 0):
+            return S.NONNEG
+        if np.all(arr <= 0):
+            return S.NONPOS
+    except Exception:
+        pass
+    return S.UNKNOWN
+
+
+def _contains_parameter(obj) -> bool:
+    """Return True if obj is a Parameter or an expression containing one."""
+    from .parameter import Parameter
+
+    if isinstance(obj, Parameter):
+        return True
+    if isinstance(obj, Expr):
+        return _contains_parameter(obj.left) or (
+            obj.right is not None and _contains_parameter(obj.right)
+        )
+    if isinstance(obj, (list, tuple)):
+        return any(_contains_parameter(item) for item in obj)
+    return False
+
+
 def expr_curvature(obj) -> C:
     """Return the curvature of any Expr, Variable, sequence of expressions, or constant."""
     if isinstance(obj, BaseExpr):
@@ -190,6 +254,65 @@ class Expr(BaseExpr):
         return eval_expression(self, None, use_value=True)
 
     @property
+    def sign(self) -> S:
+        left_s = expr_sign(self.left)
+        right_s = expr_sign(self.right) if self.right is not None else None
+
+        if self.op == "add":
+            return _combine_signs({left_s, right_s})
+        if self.op == "sub":
+            return _combine_signs({left_s, _negate_sign(right_s)})
+        if self.op == "neg":
+            return _negate_sign(left_s)
+        if self.op in ("mul", "div"):
+            if left_s == S.ZERO:
+                return S.ZERO
+            if self.op == "mul" and right_s == S.ZERO:
+                return S.ZERO
+            if left_s == S.NONNEG and right_s == S.NONNEG:
+                return S.NONNEG
+            if left_s == S.NONPOS and right_s == S.NONPOS:
+                return S.NONNEG
+            if (left_s == S.NONNEG and right_s == S.NONPOS) or (
+                left_s == S.NONPOS and right_s == S.NONNEG
+            ):
+                return S.NONPOS
+            return S.UNKNOWN
+        if self.op == "pow":
+            if expr_curvature(self.right) == C.CONSTANT and not _contains_parameter(
+                self.right
+            ):
+                rval = self.right.value if isinstance(self.right, BaseExpr) else self.right
+                try:
+                    exp = float(rval)
+                    if exp == 0:
+                        return S.NONNEG
+                    if exp.is_integer() and int(exp) % 2 == 0:
+                        return S.NONNEG
+                    if exp.is_integer() and int(exp) % 2 == 1 and left_s == S.NONPOS:
+                        return S.NONPOS
+                except Exception:
+                    pass
+            if left_s == S.NONNEG:
+                return S.NONNEG
+            return S.UNKNOWN
+        if self.op == "matmul":
+            if left_s == S.ZERO or right_s == S.ZERO:
+                return S.ZERO
+            if left_s == S.NONNEG and right_s == S.NONNEG:
+                return S.NONNEG
+            if left_s == S.NONPOS and right_s == S.NONPOS:
+                return S.NONNEG
+            if (left_s == S.NONNEG and right_s == S.NONPOS) or (
+                left_s == S.NONPOS and right_s == S.NONNEG
+            ):
+                return S.NONPOS
+            return S.UNKNOWN
+        if self.op in ("getitem", "transpose", "flatten"):
+            return left_s
+        return S.UNKNOWN
+
+    @property
     def curvature(self):
         def negate_curvature(conv):
             if conv == C.CONVEX:
@@ -225,18 +348,18 @@ class Expr(BaseExpr):
             if left == C.CONSTANT:
                 if right in (C.CONSTANT, C.AFFINE):
                     return right
-                arr = np.asarray(get_const_val(self.left))
-                if np.all(arr >= 0):
+                ls = expr_sign(self.left)
+                if ls in (S.ZERO, S.NONNEG):
                     return right
-                elif np.all(arr <= 0):
+                elif ls == S.NONPOS:
                     return negate_curvature(right)
             elif right == C.CONSTANT:
                 if left in (C.CONSTANT, C.AFFINE):
                     return left
-                arr = np.asarray(get_const_val(self.right))
-                if np.all(arr >= 0):
+                rs = expr_sign(self.right)
+                if rs in (S.ZERO, S.NONNEG):
                     return left
-                elif np.all(arr <= 0):
+                elif rs == S.NONPOS:
                     return negate_curvature(left)
             return C.UNKNOWN
 
@@ -244,17 +367,31 @@ class Expr(BaseExpr):
             if right == C.CONSTANT:
                 if left in (C.CONSTANT, C.AFFINE):
                     return left
-                arr = np.asarray(get_const_val(self.right))
-                if np.all(arr >= 0):
+                rs = expr_sign(self.right)
+                if rs == S.NONNEG:
                     return left
-                elif np.all(arr <= 0):
+                elif rs == S.NONPOS:
                     return negate_curvature(left)
+            elif left == C.CONSTANT:
+                # c / g(x): for g >= 0 concave (or affine), 1/g is convex
+                ls = expr_sign(self.left)
+                rs = expr_sign(self.right)
+                if rs == S.NONNEG and right in (C.AFFINE, C.CONCAVE):
+                    if ls in (S.ZERO, S.NONNEG):
+                        return C.CONVEX
+                    if ls == S.NONPOS:
+                        return C.CONCAVE
             return C.UNKNOWN
 
         elif self.op == "pow":
-            if right == C.CONSTANT:
+            if right == C.CONSTANT and not _contains_parameter(self.right):
                 right_val = get_const_val(self.right)
-                exp = float(right_val) if hasattr(right_val, "__float__") else right_val
+                try:
+                    exp = float(right_val) if hasattr(right_val, "__float__") else right_val
+                except Exception:
+                    return C.UNKNOWN
+                if not isinstance(exp, (int, float)):
+                    return C.UNKNOWN
                 is_integer = isinstance(exp, int) or (
                     isinstance(exp, float) and exp.is_integer()
                 )
@@ -264,13 +401,21 @@ class Expr(BaseExpr):
                 elif exp == 0:
                     return C.CONSTANT
 
-                # Negative exponents require positivity analysis we don't have
-                if exp < 0:
-                    return C.UNKNOWN
-
-                # Even integer powers of affine expressions are convex regardless of sign
+                # Even integer powers >= 2 of affine expressions are convex regardless of sign
                 if is_integer and int(exp) % 2 == 0 and int(exp) >= 2:
                     if left == C.AFFINE:
+                        return C.CONVEX
+
+                # Sign-aware power rules on nonnegative base (x >= 0):
+                # - p >= 1: convex & nondecreasing -> convex(convex) = convex
+                # - 0 < p < 1: concave & nondecreasing -> concave(concave) = concave
+                # - p < 0: convex & nonincreasing -> convex(concave) = convex
+                if expr_sign(self.left) == S.NONNEG:
+                    if exp >= 1 and left in (C.AFFINE, C.CONVEX):
+                        return C.CONVEX
+                    if 0 < exp < 1 and left in (C.AFFINE, C.CONCAVE):
+                        return C.CONCAVE
+                    if exp < 0 and left in (C.AFFINE, C.CONCAVE):
                         return C.CONVEX
 
                 return C.UNKNOWN

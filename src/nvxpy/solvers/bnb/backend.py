@@ -137,9 +137,13 @@ class BranchAndBoundBackend:
         branch_opt = _pop_option(
             options, "bb_branching", "branching", "most_fractional"
         )
-        assume_convex = bool(
-            _pop_option(options, "bb_assume_convex", "assume_convex", False)
+        assume_convex_opt = _pop_option(
+            options, "bb_assume_convex", "assume_convex", False
         )
+        if isinstance(assume_convex_opt, str) and assume_convex_opt.lower() == "auto":
+            assume_convex = bool(problem_data.is_convex)
+        else:
+            assume_convex = bool(assume_convex_opt)
         use_oa_cuts = bool(
             _pop_option(options, "bb_use_oa_cuts", "use_oa_cuts", assume_convex)
         )
@@ -336,13 +340,46 @@ class BranchAndBoundBackend:
             elif verbose:
                 logger.info("Initial heuristics found no feasible solution")
 
+        # Optional presolve: find a feasible continuous starting point for the root NLP
+        root_x0 = problem_data.x0.copy()
+        if problem_data.presolve and cons:
+            try:
+                presolve_bounds = [
+                    (
+                        None if (lo is None or not np.isfinite(lo)) else float(lo),
+                        None if (hi is None or not np.isfinite(hi)) else float(hi),
+                    )
+                    for lo, hi in (
+                        initial_var_bounds.get(i, (float("-inf"), float("inf")))
+                        for i in range(n_vars)
+                    )
+                ]
+                presolve_opts = build_scipy_minimize_options(
+                    nlp_method if nlp_method != "IPOPT" else "SLSQP",
+                    maxiter=min(nlp_maxiter, 100),
+                    ftol=nlp_ftol,
+                )
+                pre_res = minimize(
+                    lambda _x: 0.0,
+                    root_x0,
+                    method=nlp_method if nlp_method != "IPOPT" else "SLSQP",
+                    jac=lambda x: np.zeros_like(x),
+                    bounds=presolve_bounds,
+                    constraints=cons,
+                    options=presolve_opts,
+                )
+                if pre_res.x is not None and np.all(np.isfinite(pre_res.x)):
+                    root_x0 = np.asarray(pre_res.x, dtype=float)
+            except Exception as e:
+                logger.debug(f"B&B presolve skipped: {e}")
+
         # Root node + O(log N) dual-heap queue with lazy deletion
         root = BBNode(
             priority=float("-inf"),
             node_id=0,
             depth=0,
             var_bounds=initial_var_bounds,
-            parent_solution=problem_data.x0.copy(),
+            parent_solution=root_x0,
             lower_bound=float("-inf"),
         )
 

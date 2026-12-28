@@ -16,6 +16,7 @@ from autograd import jacobian
 from ...constants import Curvature, DEFAULT_NEAR_ZERO
 from ..base import (
     ProblemData,
+    build_scipy_constraints,
     is_simple_bound_constraint,
     wrap_projection_constraint,
 )
@@ -192,111 +193,6 @@ def create_child_nodes(
     )
 
     return left_node, right_node
-
-
-def _make_affine_constraint_dict(
-    cfn_type: str,
-    A: np.ndarray,
-    b: np.ndarray,
-    curvature: Curvature | None,
-) -> Dict:
-    """Create a fast pure-NumPy scipy constraint dict for an affine residual A @ x + b."""
-    A_np = np.asarray(A, dtype=float)
-    b_np = np.asarray(b, dtype=float).ravel()
-    if A_np.ndim == 1:
-        A_np = A_np.reshape(1, -1)
-
-    def affine_fun(x, _A=A_np, _b=b_np):
-        return _A @ np.asarray(x, dtype=float) + _b
-
-    def affine_jac(_x, _A=A_np):
-        return _A
-
-    return {
-        "type": cfn_type,
-        "fun": affine_fun,
-        "jac": affine_jac,
-        "curvature": curvature,
-        "_affine_A": A_np,
-        "_affine_b": b_np,
-    }
-
-
-def build_scipy_constraints(
-    problem_data: ProblemData,
-    strip_simple_bounds: bool = True,
-) -> List[Dict]:
-    """Build scipy constraint dictionaries from problem data.
-
-    Optimizations applied:
-    - Strips whole-variable simple bound constraints (already enforced via `bounds`),
-      preventing duplicate active-set constraints and redundant Jacobian calls in SLSQP.
-    - Reuses precomputed `cfn.jac` when present instead of re-wrapping with autograd.
-    - Converts CONSTANT / AFFINE constraints into direct NumPy `A @ x + b` callables
-      with cached constant Jacobians (eliminating Autograd tracing on linear constraints).
-    - Wraps projection constraints (`<-`) with `problem_data.projection_tolerance`.
-    """
-    cons: List[Dict] = []
-    if problem_data.constraints is None:
-        return cons
-
-    x0 = np.asarray(problem_data.x0, dtype=float)
-
-    for i, constraint in enumerate(problem_data.constraints):
-        if constraint.op == "in":
-            raise RuntimeError(
-                f"Unexpected 'in' constraint found: {constraint}. "
-                "DiscreteSet and DiscreteRanges constraints should be "
-                "reformulated to indicator variables during Problem construction."
-            )
-
-        if strip_simple_bounds and is_simple_bound_constraint(constraint, problem_data):
-            continue
-
-        if i < len(problem_data.constraint_fns):
-            cfn = problem_data.constraint_fns[i]
-            curvature = cfn.curvature if cfn.curvature is not None else getattr(constraint, "curvature", None)
-
-            if cfn.op == "<-":
-                wrapped_fun = wrap_projection_constraint(
-                    cfn, problem_data.projection_tolerance
-                )
-                cons.append(
-                    {
-                        "type": "ineq",
-                        "fun": wrapped_fun,
-                        "jac": jacobian(wrapped_fun),
-                        "curvature": curvature,
-                    }
-                )
-                continue
-
-            con_jac = cfn.jac if cfn.jac is not None else jacobian(cfn.fun)
-
-            # Fast path for affine / constant constraints: precompute A and b once
-            if curvature in (Curvature.CONSTANT, Curvature.AFFINE):
-                try:
-                    J = np.asarray(con_jac(x0), dtype=float)
-                    r0 = np.asarray(cfn.fun(x0), dtype=float).ravel()
-                    if J.ndim == 1:
-                        J = J.reshape(1, -1)
-                    if J.shape == (len(r0), len(x0)) and np.all(np.isfinite(J)) and np.all(np.isfinite(r0)):
-                        b = r0 - J @ x0
-                        cons.append(_make_affine_constraint_dict(cfn.type, J, b, curvature))
-                        continue
-                except Exception as e:
-                    logger.debug(f"Affine fast-path fallback for constraint {i}: {e}")
-
-            cons.append(
-                {
-                    "type": cfn.type,
-                    "fun": cfn.fun,
-                    "jac": con_jac,
-                    "curvature": curvature,
-                }
-            )
-
-    return cons
 
 
 def remove_redundant_equality_constraints(

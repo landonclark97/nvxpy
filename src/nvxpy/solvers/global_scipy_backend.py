@@ -20,6 +20,7 @@ from scipy.optimize import (
     basinhopping,
     differential_evolution,
     dual_annealing,
+    LinearConstraint,
     NonlinearConstraint,
     shgo,
 )
@@ -28,54 +29,14 @@ from ..constants import Solver, DEFAULT_FEASIBILITY_TOL
 from .base import (
     uses_projection,
     downgrade_for_projection,
-    wrap_projection_constraint,
+    build_scipy_constraint_objects,
     extract_simple_bounds,
     is_simple_bound_constraint,
-    ConstraintFn,
     ProblemData,
     SolverResult,
     SolverStats,
     SolverStatus,
 )
-
-
-def _build_nonlinear_constraints(
-    constraint_fns: List[ConstraintFn],
-    for_projection: bool = False,
-    projection_tolerance: float = 0.0,
-) -> List[NonlinearConstraint]:
-    """Build NonlinearConstraint objects for scipy global optimizers.
-
-    For projection constraints (<-):
-    - Main solve (for_projection=False): Apply p_tol so constraint is
-      p_tol - ||x - proj(x)|| >= 0, i.e., ||x - proj(x)|| <= p_tol
-    - Projection phase (for_projection=True): Enforce equality ||x - proj(x)|| == 0
-    """
-    constraints: List[NonlinearConstraint] = []
-
-    for c in constraint_fns:
-        from autograd import jacobian
-
-        if c.op == "<-":
-            if for_projection:
-                # Projection phase: enforce equality (norm == 0)
-                lb, ub = 0.0, 0.0
-                con_fun = c.fun
-            else:
-                # Main solve: apply tolerance (p_tol - norm >= 0)
-                lb, ub = 0.0, np.inf
-                con_fun = wrap_projection_constraint(c, projection_tolerance)
-        elif c.type == "eq":
-            lb, ub = 0.0, 0.0
-            con_fun = c.fun
-        else:  # ineq: residual >= 0
-            lb, ub = 0.0, np.inf
-            con_fun = c.fun
-
-        con_jac = jacobian(con_fun)
-        constraints.append(NonlinearConstraint(con_fun, lb, ub, jac=con_jac))
-
-    return constraints
 
 
 def _resolve_bounds(
@@ -122,14 +83,17 @@ def _has_nonbound_constraints(problem_data: ProblemData) -> bool:
 
 def _is_feasible(
     x: np.ndarray,
-    constraints: List[NonlinearConstraint],
+    constraints: List[LinearConstraint | NonlinearConstraint],
     tol: float = DEFAULT_FEASIBILITY_TOL,
 ) -> bool:
-    """Check feasibility against NonlinearConstraint objects."""
+    """Check feasibility against LinearConstraint / NonlinearConstraint objects."""
     if not constraints:
         return True
     for c in constraints:
-        vals = c.fun(x)
+        if isinstance(c, LinearConstraint):
+            vals = np.atleast_1d(np.asarray(c.A, dtype=float) @ x)
+        else:
+            vals = np.atleast_1d(c.fun(x))
         lb = np.broadcast_to(c.lb, vals.shape)
         ub = np.broadcast_to(c.ub, vals.shape)
         if np.any(vals < lb - tol) or np.any(vals > ub + tol):
@@ -181,8 +145,17 @@ class GlobalScipyBackend:
         setup_time = problem_data.setup_time
         solve_time = 0.0
 
+        if problem_data.presolve:
+            warnings.warn(
+                f"presolve=True is not supported by global solver '{method}' and will be ignored."
+            )
+
         obj_func = problem_data.objective_fn
-        obj_grad = grad(obj_func)
+        obj_grad = (
+            problem_data.objective_grad
+            if problem_data.objective_grad is not None
+            else grad(obj_func)
+        )
 
         options = dict(solver_options)
         bounds_opt = options.pop("bounds", None)
@@ -194,16 +167,17 @@ class GlobalScipyBackend:
         )
         setup_time += time.time() - compile_start
 
-        constraints: List[NonlinearConstraint] = []
+        constraints: List[LinearConstraint | NonlinearConstraint] = []
         has_nonbound_constraints = _has_nonbound_constraints(problem_data)
 
         if has_nonbound_constraints:
             if method in self.CONSTRAINT_AWARE_METHODS:
                 compile_start = time.time()
-                constraints = _build_nonlinear_constraints(
-                    problem_data.constraint_fns,
+                constraints = build_scipy_constraint_objects(
+                    problem_data,
+                    strip_simple_bounds=(bounds_opt is None),
                     for_projection=False,
-                    projection_tolerance=problem_data.projection_tolerance,
+                    include_hess=False,
                 )
                 setup_time += time.time() - compile_start
             else:
@@ -225,8 +199,11 @@ class GlobalScipyBackend:
         projection_result = None
         if uses_projection(problem_data) and method in self.CONSTRAINT_AWARE_METHODS:
             compile_start = time.time()
-            proj_constraints = _build_nonlinear_constraints(
-                problem_data.constraint_fns, for_projection=True
+            proj_constraints = build_scipy_constraint_objects(
+                problem_data,
+                strip_simple_bounds=(bounds_opt is None),
+                for_projection=True,
+                include_hess=False,
             )
             setup_time += time.time() - compile_start
 

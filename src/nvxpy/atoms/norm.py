@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..constants import Curvature as C, EPSILON
-from ..expression import ExprLike
+from ..constants import Curvature as C, EPSILON, Sign as S
+from ..expression import ExprLike, expr_sign
 from .base import Atom
 
 
@@ -56,6 +56,9 @@ class norm(Atom):
     def __call__(self, x: np.ndarray) -> np.ndarray:
         return _smooth_norm(x, ord=self.ord, axis=self.axis)
 
+    def _atom_sign(self, left: S, right: S | None = None) -> S:
+        return S.NONNEG
+
     def _atom_curvature(self, left: C, right: C | None = None) -> C:
         o = self.ord
         is_convex_ord = (
@@ -63,9 +66,18 @@ class norm(Atom):
             or (isinstance(o, (int, float)) and (o >= 1 or np.isposinf(o)))
             or (isinstance(o, str) and o in ("fro", "nuc"))
         )
-        # Norm is not globally monotone on R^n, so without nonnegativity sign analysis
-        # norm(arg) is only guaranteed convex for affine arguments.
-        return C.CONVEX if is_convex_ord and left == C.AFFINE else C.UNKNOWN
+        if not is_convex_ord:
+            return C.UNKNOWN
+        if left == C.AFFINE:
+            return C.CONVEX
+        # Norm is nondecreasing on R_+^n (nonnegative entries), so norm(convex) is convex
+        # when the argument is nonnegative (and norm(concave) when nonpositive).
+        arg_sign = expr_sign(self.left)
+        if left == C.CONVEX and arg_sign in (S.ZERO, S.NONNEG):
+            return C.CONVEX
+        if left == C.CONCAVE and arg_sign in (S.ZERO, S.NONPOS):
+            return C.CONVEX
+        return C.UNKNOWN
 
     @property
     def shape(self) -> tuple[int, ...]:

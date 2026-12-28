@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Callable, Dict, List, Protocol, Sequence, Tuple, TYPE_CHECKING
 
 import autograd.numpy as anp  # type: ignore
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..constants import Curvature
@@ -64,6 +67,7 @@ class ConstraintFn:
     type: str  # "eq" or "ineq"
     op: str
     jac: Callable[[ArrayLike], ArrayLike] | None = None
+    hess: Callable[[ArrayLike, ArrayLike], ArrayLike] | None = None
     curvature: Curvature | None = None
 
 
@@ -95,6 +99,10 @@ class ProblemData:
     sos1_groups: List[List[int]] | None = None
     # Curvature of the objective expression (CONSTANT, AFFINE, CONVEX, etc.)
     objective_curvature: Curvature | None = None
+    # True if objective and all constraints are provably convex
+    is_convex: bool = False
+    # Optional precomputed objective Hessian (e.g. from JAX backend)
+    objective_hess: Callable[[ArrayLike], ArrayLike] | None = None
 
     def unpack(self, x: Sequence[float]) -> Dict[str, ArrayLike]:
         if isinstance(x, anp.ndarray):
@@ -315,6 +323,13 @@ def extract_simple_bounds(problem_data: ProblemData) -> Dict[int, Tuple[float, f
 
 def _as_bound_values(value: Any, shape: Tuple[int, ...]) -> List[float] | None:
     """Return flattened numeric bound values broadcast to a variable shape."""
+    from ..parameter import Parameter
+
+    if isinstance(value, Parameter):
+        if value.value is None:
+            return None
+        value = value.value
+
     try:
         arr = anp.asarray(value, dtype=float)
     except (TypeError, ValueError):
@@ -468,3 +483,214 @@ def remove_redundant_equality_constraints(
     except Exception:
         # If anything fails, return original constraints
         return constraint_fns, 0
+
+
+def _make_affine_constraint_dict(
+    cfn_type: str,
+    A: ArrayLike,
+    b: ArrayLike,
+    curvature: "Curvature | None",
+) -> Dict[str, Any]:
+    """Create a fast pure-NumPy scipy constraint dict for an affine residual A @ x + b."""
+    A_np = anp.asarray(A, dtype=float)
+    b_np = anp.asarray(b, dtype=float).ravel()
+    if A_np.ndim == 1:
+        A_np = A_np.reshape(1, -1)
+
+    def affine_fun(x, _A=A_np, _b=b_np):
+        return _A @ anp.asarray(x, dtype=float) + _b
+
+    def affine_jac(_x, _A=A_np):
+        return _A
+
+    return {
+        "type": cfn_type,
+        "fun": affine_fun,
+        "jac": affine_jac,
+        "curvature": curvature,
+        "_affine_A": A_np,
+        "_affine_b": b_np,
+    }
+
+
+def build_scipy_constraints(
+    problem_data: ProblemData,
+    strip_simple_bounds: bool = True,
+    for_projection: bool = False,
+) -> List[Dict[str, Any]]:
+    """Build scipy constraint dictionaries from problem data.
+
+    Shared across SciPy, GlobalSciPy, IPOPT, and Branch-and-Bound backends:
+    - Optionally strips whole-variable simple bound constraints (enforced natively
+      via solver `bounds`), preventing duplicate active-set constraints.
+    - Reuses precomputed `cfn.jac` when present instead of re-wrapping with autograd.
+    - Converts CONSTANT / AFFINE constraints into direct NumPy `A @ x + b` callables
+      with cached constant Jacobians (eliminating Autograd tracing on linear constraints).
+    - Handles projection constraints (`<-`): wrapped with `projection_tolerance` in
+      main solve, or treated as equality `||x - proj(x)|| == 0` in projection phase.
+    """
+    from autograd import jacobian
+    from ..constants import Curvature
+
+    cons: List[Dict[str, Any]] = []
+    x0 = anp.asarray(problem_data.x0, dtype=float)
+    raw_constraints = problem_data.constraints
+
+    for i, cfn in enumerate(problem_data.constraint_fns):
+        constraint = (
+            raw_constraints[i]
+            if raw_constraints is not None and i < len(raw_constraints)
+            else None
+        )
+
+        if constraint is not None and constraint.op == "in":
+            raise RuntimeError(
+                f"Unexpected 'in' constraint found: {constraint}. "
+                "DiscreteSet and DiscreteRanges constraints should be "
+                "reformulated to indicator variables during Problem construction."
+            )
+
+        if (
+            strip_simple_bounds
+            and constraint is not None
+            and is_simple_bound_constraint(constraint, problem_data)
+        ):
+            continue
+
+        curvature = (
+            cfn.curvature
+            if cfn.curvature is not None
+            else (getattr(constraint, "curvature", None) if constraint is not None else None)
+        )
+
+        if cfn.op == "<-":
+            if for_projection:
+                con_jac = cfn.jac if cfn.jac is not None else jacobian(cfn.fun)
+                cons.append(
+                    {
+                        "type": "eq",
+                        "fun": cfn.fun,
+                        "jac": con_jac,
+                        "hess": cfn.hess,
+                        "curvature": curvature,
+                    }
+                )
+            else:
+                wrapped_fun = wrap_projection_constraint(
+                    cfn, problem_data.projection_tolerance
+                )
+                if cfn.jac is not None:
+                    base_jac = cfn.jac
+
+                    def wrapped_jac(x, _j=base_jac):
+                        return -anp.asarray(_j(x), dtype=float)
+                else:
+                    wrapped_jac = jacobian(wrapped_fun)
+                wrapped_hess = None
+                if cfn.hess is not None:
+                    base_hess = cfn.hess
+
+                    def wrapped_hess(x, v, _h=base_hess):
+                        return -anp.asarray(_h(x, v), dtype=float)
+                cons.append(
+                    {
+                        "type": "ineq",
+                        "fun": wrapped_fun,
+                        "jac": wrapped_jac,
+                        "hess": wrapped_hess,
+                        "curvature": curvature,
+                    }
+                )
+            continue
+
+        con_jac = cfn.jac if cfn.jac is not None else jacobian(cfn.fun)
+
+        # Fast path for affine / constant constraints: precompute A and b once
+        if curvature in (Curvature.CONSTANT, Curvature.AFFINE):
+            try:
+                J = anp.asarray(con_jac(x0), dtype=float)
+                r0 = anp.asarray(cfn.fun(x0), dtype=float).ravel()
+                if J.ndim == 1:
+                    J = J.reshape(1, -1)
+                if (
+                    J.shape == (len(r0), len(x0))
+                    and anp.all(anp.isfinite(J))
+                    and anp.all(anp.isfinite(r0))
+                ):
+                    b = r0 - J @ x0
+                    cons.append(_make_affine_constraint_dict(cfn.type, J, b, curvature))
+                    continue
+            except Exception as e:
+                logger.debug(f"Affine fast-path fallback for constraint {i}: {e}")
+
+        cons.append(
+            {
+                "type": cfn.type,
+                "fun": cfn.fun,
+                "jac": con_jac,
+                "hess": cfn.hess,
+                "curvature": curvature,
+            }
+        )
+
+    return cons
+
+
+def build_scipy_constraint_objects(
+    problem_data: ProblemData,
+    strip_simple_bounds: bool = True,
+    for_projection: bool = False,
+    include_hess: bool = False,
+) -> List[Any]:
+    """Build SciPy LinearConstraint / NonlinearConstraint objects from ProblemData.
+
+    Affine constraints are emitted as native ``LinearConstraint`` objects (avoiding
+    SciPy's ``delta_grad == 0.0`` quasi-Newton warnings and giving exact linear
+    structure to ``trust-constr``, ``differential_evolution``, and ``shgo``).
+    Nonlinear constraints reuse precomputed Jacobians and optionally supply exact
+    weighted Hessians for ``trust-constr``.
+    """
+    from scipy.optimize import LinearConstraint, NonlinearConstraint
+
+    dict_cons = build_scipy_constraints(
+        problem_data,
+        strip_simple_bounds=strip_simple_bounds,
+        for_projection=for_projection,
+    )
+    objects: List[Any] = []
+    for c in dict_cons:
+        if "_affine_A" in c and "_affine_b" in c:
+            A = c["_affine_A"]
+            b = c["_affine_b"]
+            lb = -b
+            ub = -b if c["type"] == "eq" else anp.full(len(b), anp.inf)
+            objects.append(LinearConstraint(A, lb, ub))
+        else:
+            lb = 0.0
+            ub = 0.0 if c["type"] == "eq" else anp.inf
+            kwargs: Dict[str, Any] = {"jac": c["jac"]}
+            if include_hess:
+                kwargs["hess"] = (
+                    c["hess"]
+                    if c.get("hess") is not None
+                    else make_constraint_hessian(c["fun"])
+                )
+            objects.append(NonlinearConstraint(c["fun"], lb, ub, **kwargs))
+    return objects
+
+
+def make_constraint_hessian(
+    con_fun: Callable[[ArrayLike], ArrayLike],
+) -> Callable[[ArrayLike, ArrayLike], ArrayLike]:
+    """Build a SciPy trust-constr constraint Hessian callable H(x, v) = sum_i v_i H_i(x)."""
+    from autograd import hessian
+
+    def weighted_con(x, v):
+        return anp.sum(anp.ravel(con_fun(x)) * anp.ravel(v))
+
+    weighted_hess = hessian(weighted_con, argnum=0)
+
+    def con_hess(x, v):
+        return anp.asarray(weighted_hess(x, v), dtype=float)
+
+    return con_hess

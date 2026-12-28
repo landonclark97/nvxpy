@@ -5,15 +5,16 @@ import warnings
 from typing import Dict
 
 import autograd.numpy as np
-from autograd import grad, jacobian, hessian
+from autograd import grad, hessian
 from scipy.optimize import minimize
 
+from ..constants import Curvature
 from .base import (
     uses_projection,
     downgrade_for_projection,
-    wrap_projection_constraint,
+    build_scipy_constraints,
+    build_scipy_constraint_objects,
     extract_simple_bounds,
-    is_simple_bound_constraint,
     SCIPY_STATUS_MAP,
     ProblemData,
     SolverResult,
@@ -104,57 +105,72 @@ class ScipyBackend:
         solve_time = 0.0
 
         obj_func = problem_data.objective_fn
-        gradient = grad(obj_func)
-        uses_hessian = method in self.HESSIAN_METHODS
-        hess_func = hessian(obj_func) if uses_hessian else None
+        gradient = (
+            problem_data.objective_grad
+            if problem_data.objective_grad is not None
+            else grad(obj_func)
+        )
 
         options = dict(solver_options)
         explicit_bounds = options.pop("bounds", None)
+        use_hessian_opt = options.pop("use_hessian", None)
+
+        is_trust_constr = method == "trust-constr"
+        uses_hessian = (method in self.HESSIAN_METHODS) or (
+            is_trust_constr and (use_hessian_opt is None or bool(use_hessian_opt))
+        )
+
+        hess_func = None
+        if uses_hessian:
+            if problem_data.objective_curvature in (
+                Curvature.CONSTANT,
+                Curvature.AFFINE,
+            ):
+                n_vars = len(x0)
+
+                def _zero_hess(_x, _n=n_vars):
+                    return np.zeros((_n, _n), dtype=float)
+
+                hess_func = _zero_hess
+            elif problem_data.objective_hess is not None:
+                hess_func = problem_data.objective_hess
+            else:
+                raw_hess = hessian(obj_func)
+
+                def _exact_hess(x, _h=raw_hess):
+                    return np.asarray(_h(x), dtype=float)
+
+                hess_func = _exact_hess
+
         bounds = self._resolve_bounds(problem_data, explicit_bounds)
         has_bounds = any(lb is not None or ub is not None for lb, ub in bounds)
         uses_bounds = method in self.BOUND_METHODS and has_bounds
 
-        simple_bound_constraint_indices = set()
-        if uses_bounds and problem_data.constraints is not None:
-            simple_bound_constraint_indices = {
-                i
-                for i, constraint in enumerate(problem_data.constraints)
-                if is_simple_bound_constraint(constraint, problem_data)
-            }
-
-        # Build scipy constraint dicts from ConstraintFn objects
-        # For projection constraints (<-), apply p_tol so the constraint becomes
-        # p_tol - ||x - proj(x)|| >= 0, i.e., ||x - proj(x)|| <= p_tol
-        cons = []
-        for i, c in enumerate(problem_data.constraint_fns):
-            if i in simple_bound_constraint_indices:
-                continue
-            if c.op == "<-":
-                # Wrap projection constraint to apply tolerance
-                wrapped_fun = wrap_projection_constraint(
-                    c, problem_data.projection_tolerance
-                )
-                cons.append(
-                    {
-                        "type": "ineq",  # p_tol - norm >= 0
-                        "fun": wrapped_fun,
-                        "jac": jacobian(wrapped_fun),
-                    }
-                )
-            else:
-                cons.append(
-                    {
-                        "type": c.type,
-                        "fun": c.fun,
-                        "jac": jacobian(c.fun),
-                    }
-                )
+        # Build constraints via shared preparation (strips simple bounds, reuses
+        # precomputed Jacobians, fast-paths affine constraints to A @ x + b or
+        # native SciPy LinearConstraint for trust-constr).
+        if is_trust_constr:
+            cons = build_scipy_constraint_objects(
+                problem_data,
+                strip_simple_bounds=uses_bounds,
+                for_projection=False,
+                include_hess=uses_hessian,
+            )
+        else:
+            cons = build_scipy_constraints(
+                problem_data,
+                strip_simple_bounds=uses_bounds,
+                for_projection=False,
+            )
 
         def dummy_func(_):
             return 0.0
 
         def dummy_jac(x):
             return np.zeros_like(x)
+
+        def dummy_hess(x):
+            return np.zeros((len(x), len(x)), dtype=float)
 
         uses_gradient = method in self.GRADIENT_METHODS
         uses_constraints = method in self.CONSTRAINED_METHODS
@@ -177,6 +193,8 @@ class ScipyBackend:
                 presolve_kwargs["bounds"] = bounds
             if uses_gradient:
                 presolve_kwargs["jac"] = dummy_jac
+            if uses_hessian:
+                presolve_kwargs["hess"] = dummy_hess
             presolve_result = minimize(dummy_func, x0, **presolve_kwargs)
             x0 = presolve_result.x
             solve_time += time.time() - start_time
@@ -204,20 +222,24 @@ class ScipyBackend:
 
         projection_result = None
         if uses_projection(problem_data):
-            # Build projection constraints (treat <- as equality)
-            proj_cons = []
-            for c in problem_data.constraint_fns:
-                con_type = "eq" if c.op == "<-" else c.type
-                proj_cons.append(
-                    {
-                        "type": con_type,
-                        "fun": c.fun,
-                        "jac": jacobian(c.fun),
-                    }
+            if is_trust_constr:
+                proj_cons = build_scipy_constraint_objects(
+                    problem_data,
+                    strip_simple_bounds=uses_bounds,
+                    for_projection=True,
+                    include_hess=uses_hessian,
+                )
+            else:
+                proj_cons = build_scipy_constraints(
+                    problem_data,
+                    strip_simple_bounds=uses_bounds,
+                    for_projection=True,
                 )
 
             if proj_cons:
                 proj_options = dict(solver_options)
+                proj_options.pop("bounds", None)
+                proj_options.pop("use_hessian", None)
                 proj_options.setdefault("maxiter", problem_data.projection_maxiter)
 
                 start_time = time.time()
@@ -230,6 +252,8 @@ class ScipyBackend:
                     proj_kwargs["bounds"] = bounds
                 if uses_gradient:
                     proj_kwargs["jac"] = dummy_jac
+                if uses_hessian:
+                    proj_kwargs["hess"] = dummy_hess
                 projection_result = minimize(dummy_func, x_sol, **proj_kwargs)
                 solve_time += time.time() - start_time
 

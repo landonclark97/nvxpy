@@ -189,10 +189,14 @@ class TestExpressionCurvature:
         expr = x**4
         assert expr.curvature == C.CONVEX
 
-        # CONVEX^2 = UNKNOWN (requires positivity analysis to verify non-negativity)
+        # NONNEG CONVEX^2 = CONVEX (sign tracking proves norm(x) >= 0)
         convex_expr = norm(x)
         expr = convex_expr**2
-        assert expr.curvature == C.UNKNOWN
+        assert expr.curvature == C.CONVEX
+
+        # Unsigned CONVEX^2 = UNKNOWN (base can be negative)
+        unsigned_convex = x[0] ** 2 - 10
+        assert (unsigned_convex**2).curvature == C.UNKNOWN
 
         # CONCAVE^0.5 = UNKNOWN (requires positivity analysis)
         concave_expr = -norm(x)
@@ -605,6 +609,134 @@ class TestCurvatureEdgeCases:
         # Projection constraints (<-) return UNKNOWN without crashing
         assert Constraint(X, "<-", SO(2)).curvature == C.UNKNOWN
         assert Constraint(X, "<-", PolarDecomposition(X)).curvature == C.UNKNOWN
+
+
+class TestSignAndAutoConvex:
+    """Tests for Sign propagation, sign-aware curvature, duplicate vars, and is_convex."""
+
+    def test_variable_signs(self):
+        from nvxpy.constants import Sign as S
+
+        x = Variable(shape=(2,))
+        x_pos = Variable(shape=(2,), pos=True)
+        x_neg = Variable(shape=(2,), neg=True)
+        b = Variable(shape=(2,), binary=True)
+
+        assert x.sign == S.UNKNOWN
+        assert x_pos.sign == S.NONNEG
+        assert x_neg.sign == S.NONPOS
+        assert b.sign == S.NONNEG
+
+    def test_expression_and_atom_signs(self):
+        from nvxpy.atoms import abs as nvx_abs, amax, amin, exp, maximum, minimum, sqrt, trace
+        from nvxpy.constants import Sign as S
+
+        x = Variable(shape=(2,))
+        p = Variable(shape=(2,), pos=True)
+        n = Variable(shape=(2,), neg=True)
+        M = Variable(shape=(2, 2), pos=True)
+
+        assert (p + p).sign == S.NONNEG
+        assert (n + n).sign == S.NONPOS
+        assert (p - n).sign == S.NONNEG
+        assert (n - p).sign == S.NONPOS
+        assert (-p).sign == S.NONPOS
+        assert (-n).sign == S.NONNEG
+        assert (p * p).sign == S.NONNEG
+        assert (p * n).sign == S.NONPOS
+        assert (n * n).sign == S.NONNEG
+        assert (p / 2).sign == S.NONNEG
+        assert (p / -2).sign == S.NONPOS
+        assert (x**2).sign == S.NONNEG
+        assert (p**3).sign == S.NONNEG
+        assert (n**3).sign == S.NONPOS
+        assert (np.eye(2) @ p).sign == S.NONNEG
+        assert (-np.eye(2) @ p).sign == S.NONPOS
+        assert nvx_abs(x).sign == S.NONNEG
+        assert norm(x).sign == S.NONNEG
+        assert exp(x).sign == S.NONNEG
+        assert sqrt(p).sign == S.NONNEG
+        assert sum(p).sign == S.NONNEG
+        assert trace(M).sign == S.NONNEG
+        assert amax(p).sign == S.NONNEG
+        assert amin(n).sign == S.NONPOS
+        assert maximum(x, p).sign == S.NONNEG
+        assert minimum(x, n).sign == S.NONPOS
+
+    def test_sign_aware_curvature(self):
+        from nvxpy.atoms import abs as nvx_abs, sqrt
+
+        p = Variable(shape=(2,), pos=True)
+        n = Variable(shape=(2,), neg=True)
+        x = Variable(shape=(2,))
+
+        # Non-negative powers
+        assert (p**3).curvature == C.CONVEX
+        assert (p**1.5).curvature == C.CONVEX
+        assert (p**0.5).curvature == C.CONCAVE
+        assert (p ** (-1)).curvature == C.CONVEX
+        assert (p ** (-2)).curvature == C.CONVEX
+        # Non-negative convex raised to p >= 1
+        assert (norm(x) ** 3).curvature == C.CONVEX
+        # Positive constant divided by non-negative concave -> convex
+        assert (1 / p).curvature == C.CONVEX
+        assert (2 / sqrt(p)).curvature == C.CONVEX
+        assert (-2 / sqrt(p)).curvature == C.CONCAVE
+        # Unsigned base stays UNKNOWN
+        assert (1 / x).curvature == C.UNKNOWN
+        assert (n**0.5).curvature == C.UNKNOWN
+        # abs / norm of signed convex/concave
+        assert nvx_abs(norm(x)).curvature == C.CONVEX
+        assert nvx_abs(-norm(x)).curvature == C.CONVEX
+        assert norm(x**2).curvature == C.CONVEX
+        assert norm(-(x**2)).curvature == C.CONVEX
+        assert norm(x**2 - 1).curvature == C.UNKNOWN
+
+    def test_duplicate_variable_names_rejected(self):
+        import nvxpy as nvx
+
+        a = Variable(shape=(2,), name="dup")
+        b = Variable(shape=(2,), name="dup")
+        with pytest.raises(ValueError, match="Duplicate variable name"):
+            nvx.Problem(nvx.Minimize(sum(a) + sum(b)))
+
+        # Reusing the exact same Variable instance is fine
+        prob = nvx.Problem(nvx.Minimize(sum(a) + norm(a)), [a >= 0])
+        assert len(prob.vars) == 1
+
+    def test_problem_is_convex_and_bnb_auto(self):
+        import nvxpy as nvx
+
+        x = Variable(shape=(2,), name="x_cvx")
+        prob_cvx = nvx.Problem(nvx.Minimize(norm(x) ** 2), [sum(x) >= 1, x >= 0])
+        assert prob_cvx.is_convex is True
+
+        prob_max_concave = nvx.Problem(nvx.Maximize(-norm(x) ** 2), [sum(x) <= 2])
+        assert prob_max_concave.is_convex is True
+
+        prob_noncvx_obj = nvx.Problem(nvx.Minimize(-norm(x) ** 2), [sum(x) >= 1])
+        assert prob_noncvx_obj.is_convex is False
+
+        prob_noncvx_eq = nvx.Problem(nvx.Minimize(sum(x)), [norm(x) ** 2 == 1])
+        assert prob_noncvx_eq.is_convex is False
+
+        prob_noncvx_ineq = nvx.Problem(nvx.Minimize(sum(x)), [norm(x) ** 2 >= 1])
+        assert prob_noncvx_ineq.is_convex is False
+
+        # Convex MINLP with bb_assume_convex="auto"
+        xc = Variable(shape=(1,), name="xc_auto")
+        yi = Variable(shape=(1,), integer=True, name="yi_auto")
+        xc.value = np.array([0.0])
+        yi.value = np.array([0.0])
+        minlp = nvx.Problem(
+            nvx.Minimize((xc - 1.3) ** 2 + (yi - 2.6) ** 2),
+            [xc + yi >= 3.5, xc >= 0, xc <= 5, yi >= 0, yi <= 5],
+        )
+        assert minlp.is_convex is True
+        res = minlp.solve(solver=nvx.BNB, solver_options={"bb_assume_convex": "auto"})
+        assert res.status == nvx.SolverStatus.OPTIMAL
+        assert np.isclose(yi.value[0], 3.0, atol=1e-3)
+        assert np.isclose(xc.value[0], 1.3, atol=1e-2)
 
 
 if __name__ == "__main__":
