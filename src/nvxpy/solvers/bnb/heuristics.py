@@ -4,13 +4,11 @@ Primal Heuristics for Finding Feasible Solutions
 This module implements heuristics for finding feasible integer solutions
 during branch-and-bound search:
 
-- Simple rounding: Round continuous solution to nearest integers
+- Simple rounding: Round continuous solution to nearest integers (SOS1-aware)
 - Fix-and-optimize: Fix integers and solve NLP for continuous variables
-- Feasibility pump: Alternate between NLP and MILP to find feasible points
-
-Note: Discrete set constraints (x ^ [values]) are now reformulated to
-binary indicator variables during Problem construction. These are handled
-with standard integer rounding heuristics.
+  (with zero-cost direct evaluation when all variables are integer)
+- Feasibility pump: Alternate between smooth L2-penalized NLP (with analytic
+  gradient) and MILP projection (with exact affine + SOS1 + optional OA cuts)
 """
 
 from __future__ import annotations
@@ -20,12 +18,13 @@ from typing import Callable, Dict, List, Set, Tuple
 
 import autograd.numpy as np
 from autograd import grad
-from scipy.optimize import minimize, milp, LinearConstraint, Bounds
+from scipy.optimize import Bounds, LinearConstraint, milp, minimize
 
+from ...constants import Curvature, DEFAULT_CON_TOL, DEFAULT_NLP_FTOL
 from ..base import ProblemData, extract_simple_bounds
 from ..scipy_backend import ScipyBackend
 from .cuts import OACut, generate_oa_cuts
-from ...constants import DEFAULT_NLP_FTOL, DEFAULT_INT_TOL
+from .utils import build_scipy_minimize_options
 
 logger = logging.getLogger(__name__)
 
@@ -34,34 +33,79 @@ def round_integers_sos1_aware(
     x: np.ndarray,
     int_indices: List[int],
     sos1_groups: List[List[int]] | None,
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
 ) -> np.ndarray:
-    """Round integer variables with SOS1-aware handling.
+    """Round integer variables with SOS1-aware handling and optional bound clipping.
 
     For SOS1 groups (from indicator variable reformulation), sets the
-    indicator with highest value to 1 and all others to 0, ensuring
-    sum(r) == 1 is satisfied.
-
-    For other integer variables, rounds to nearest integer.
+    indicator with highest value (respecting fixed bounds) to 1 and all others to 0.
+    For other integer variables, rounds to nearest integer and clips to bounds.
     """
-    x_rounded = x.copy()
-
-    # Track which indices are part of SOS1 groups
+    x_rounded = np.asarray(x, dtype=float).copy()
     sos1_indices: Set[int] = set()
 
-    # Handle SOS1 groups: pick the indicator with max value -> 1, others -> 0
     if sos1_groups:
         for group in sos1_groups:
             sos1_indices.update(group)
-            max_idx = max(group, key=lambda idx: x[idx])
+            # Only consider candidates allowed to take value 1
+            eligible = []
+            for idx in group:
+                if var_bounds and idx in var_bounds:
+                    _, ub = var_bounds[idx]
+                    if ub is not None and ub < 0.5:
+                        continue
+                eligible.append(idx)
+            if not eligible:
+                eligible = list(group)
+            max_idx = max(eligible, key=lambda idx: x_rounded[idx])
             for idx in group:
                 x_rounded[idx] = 1.0 if idx == max_idx else 0.0
 
-    # Round remaining integer variables
     for idx in int_indices:
         if idx not in sos1_indices:
-            x_rounded[idx] = round(x_rounded[idx])
+            val = float(round(x_rounded[idx]))
+            if var_bounds and idx in var_bounds:
+                lb, ub = var_bounds[idx]
+                if lb is not None and np.isfinite(lb):
+                    val = max(val, float(np.ceil(lb - 1e-9)))
+                if ub is not None and np.isfinite(ub):
+                    val = min(val, float(np.floor(ub + 1e-9)))
+            x_rounded[idx] = val
 
     return x_rounded
+
+
+def _check_feasibility(
+    x: np.ndarray,
+    cons: List[Dict],
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
+    tol: float = DEFAULT_CON_TOL,
+) -> bool:
+    """Check variable bounds and constraint feasibility at point x."""
+    if var_bounds:
+        for idx, (lb, ub) in var_bounds.items():
+            if lb is not None and np.isfinite(lb) and x[idx] < lb - tol:
+                return False
+            if ub is not None and np.isfinite(ub) and x[idx] > ub + tol:
+                return False
+
+    for con in cons:
+        try:
+            val = np.asarray(con["fun"](x), dtype=float)
+            if con["type"] == "eq":
+                if np.any(np.abs(val) > tol):
+                    return False
+            else:
+                if np.any(val < -tol):
+                    return False
+        except Exception:
+            return False
+    return True
+
+
+def _eval_obj(obj_func: Callable, x: np.ndarray) -> float:
+    val = obj_func(x)
+    return float(val.item()) if hasattr(val, "item") else float(np.ravel(val)[0])
 
 
 def run_initial_heuristics(
@@ -77,12 +121,30 @@ def run_initial_heuristics(
     fp_penalty_growth: float = 1.5,
     fp_use_oa: bool = False,
     fp_time_limit: float = 0.5,
+    obj_grad: Callable | None = None,
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
+    nlp_options: Dict[str, object] | None = None,
 ) -> Tuple[np.ndarray | None, float]:
-    """Run heuristics to find initial feasible solution."""
-    from ..scipy_backend import ScipyBackend
-
+    """Run heuristics to find an initial feasible integer solution."""
     int_indices_set = set(int_indices)
-    best_x = None
+    n_vars = len(problem_data.x0)
+    if obj_grad is None:
+        obj_grad = (
+            problem_data.objective_grad
+            if problem_data.objective_grad is not None
+            else grad(obj_func)
+        )
+    if var_bounds is None:
+        var_bounds = extract_simple_bounds(problem_data)
+
+    scipy_bounds: List[Tuple[float | None, float | None]] = [(None, None)] * n_vars
+    for idx, (lo, hi) in var_bounds.items():
+        scipy_bounds[idx] = (
+            None if not np.isfinite(lo) else float(lo),
+            None if not np.isfinite(hi) else float(hi),
+        )
+
+    best_x: np.ndarray | None = None
     best_obj = float("inf")
 
     # 1. Simple rounding of initial point
@@ -96,23 +158,32 @@ def run_initial_heuristics(
         nlp_method,
         nlp_maxiter,
         nlp_ftol,
+        obj_grad=obj_grad,
+        var_bounds=var_bounds,
+        nlp_options=nlp_options,
     )
     if x_rounded is not None:
-        obj_val = obj_func(x_rounded)
-        obj = float(obj_val.item()) if hasattr(obj_val, "item") else float(obj_val)
+        obj = _eval_obj(obj_func, x_rounded)
         if obj < best_obj:
             best_x = x_rounded
             best_obj = obj
 
-    # 2. Solve NLP relaxation then round
+    # 2. Solve bounded NLP relaxation then round
+    eff_method = (
+        nlp_method if nlp_method in ScipyBackend.SUPPORTED_METHODS else "SLSQP"
+    )
+    min_opts = build_scipy_minimize_options(
+        eff_method, min(nlp_maxiter, 250), nlp_ftol, nlp_options
+    )
     try:
         minimize_kwargs = {
-            "method": nlp_method,
+            "method": eff_method,
+            "bounds": scipy_bounds,
             "constraints": cons,
-            "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
+            "options": min_opts,
         }
-        if nlp_method in ScipyBackend.GRADIENT_METHODS:
-            minimize_kwargs["jac"] = grad(obj_func)
+        if eff_method in ScipyBackend.GRADIENT_METHODS:
+            minimize_kwargs["jac"] = obj_grad
         result = minimize(obj_func, x0, **minimize_kwargs)
         if result.success:
             x_rounded = round_and_fix(
@@ -124,42 +195,44 @@ def run_initial_heuristics(
                 nlp_method,
                 nlp_maxiter,
                 nlp_ftol,
+                obj_grad=obj_grad,
+                var_bounds=var_bounds,
+                nlp_options=nlp_options,
             )
             if x_rounded is not None:
-                obj_val = obj_func(x_rounded)
-                obj = (
-                    float(obj_val.item())
-                    if hasattr(obj_val, "item")
-                    else float(obj_val)
-                )
+                obj = _eval_obj(obj_func, x_rounded)
                 if obj < best_obj:
                     best_x = x_rounded
                     best_obj = obj
     except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
         logger.warning(f"Initial heuristic failed: {e}")
 
-    # 3. Feasibility pump using scipy MILP
-    try:
-        fp_x, fp_obj = feasibility_pump(
-            problem_data,
-            obj_func,
-            cons,
-            int_indices,
-            int_indices_set,
-            nlp_method,
-            nlp_maxiter,
-            nlp_ftol,
-            max_iterations=fp_max_iterations,
-            penalty_init=fp_penalty_init,
-            penalty_growth=fp_penalty_growth,
-            use_oa=fp_use_oa,
-            time_limit=fp_time_limit,
-        )
-        if fp_x is not None and fp_obj < best_obj:
-            best_x = fp_x
-            best_obj = fp_obj
-    except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
-        logger.debug(f"Feasibility pump failed: {e}")
+    # 3. Feasibility pump using scipy MILP (if enabled)
+    if fp_max_iterations > 0:
+        try:
+            fp_x, fp_obj = feasibility_pump(
+                problem_data,
+                obj_func,
+                cons,
+                int_indices,
+                int_indices_set,
+                nlp_method,
+                nlp_maxiter,
+                nlp_ftol,
+                max_iterations=fp_max_iterations,
+                penalty_init=fp_penalty_init,
+                penalty_growth=fp_penalty_growth,
+                use_oa=fp_use_oa,
+                time_limit=fp_time_limit,
+                obj_grad=obj_grad,
+                var_bounds=var_bounds,
+                nlp_options=nlp_options,
+            )
+            if fp_x is not None and fp_obj < best_obj:
+                best_x = fp_x
+                best_obj = fp_obj
+        except (ValueError, RuntimeError, np.linalg.LinAlgError) as e:
+            logger.debug(f"Feasibility pump failed: {e}")
 
     return best_x, best_obj
 
@@ -174,6 +247,9 @@ def rounding_heuristic(
     nlp_method: str = "SLSQP",
     nlp_maxiter: int = 1000,
     nlp_ftol: float = DEFAULT_NLP_FTOL,
+    obj_grad: Callable | None = None,
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
+    nlp_options: Dict[str, object] | None = None,
 ) -> Tuple[np.ndarray | None, float]:
     """Try to round current solution to integer feasibility."""
     x_rounded = round_and_fix(
@@ -185,11 +261,12 @@ def rounding_heuristic(
         nlp_method,
         nlp_maxiter,
         nlp_ftol,
+        obj_grad=obj_grad,
+        var_bounds=var_bounds,
+        nlp_options=nlp_options,
     )
     if x_rounded is not None:
-        obj_val = obj_func(x_rounded)
-        obj = float(obj_val.item()) if hasattr(obj_val, "item") else float(obj_val)
-        return x_rounded, obj
+        return x_rounded, _eval_obj(obj_func, x_rounded)
     return None, float("inf")
 
 
@@ -207,105 +284,134 @@ def feasibility_pump(
     penalty_growth: float = 1.5,
     use_oa: bool = False,
     time_limit: float = 0.5,
+    obj_grad: Callable | None = None,
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
+    nlp_options: Dict[str, object] | None = None,
 ) -> Tuple[np.ndarray | None, float]:
     """
-    Feasibility pump heuristic using scipy's MILP solver.
+    Smooth L2-penalized Feasibility Pump heuristic using SciPy's HiGHS MILP solver.
 
-    The feasibility pump alternates between:
-    1. Solving a penalized NLP (objective + penalty * distance to integer target)
-    2. Rounding to an integer point
-    3. Solving a MILP with OA cuts to find a feasible integer projection
-
-    Key improvements over basic FP:
-    - OA cuts from NLP solutions are added to the MILP
-    - Cycle detection with random perturbation
-    - Penalty term in NLP to encourage integer feasibility
-    - Proper fix-and-optimize for feasible solutions
-
-    Args:
-        problem_data: Problem specification
-        obj_func: Objective function
-        cons: Scipy constraint dictionaries
-        int_indices: Indices of integer variables
-        int_indices_set: Set of integer variable indices
-        nlp_method: Method for NLP solves
-        nlp_maxiter: Max iterations for NLP solves
-        nlp_ftol: Tolerance for NLP solves
-        max_iterations: Maximum pump iterations
-        penalty_init: Initial penalty weight for distance term
-        penalty_growth: Multiplier for penalty each iteration
-        use_oa: Whether to add OA cuts to the MILP subproblem
-        time_limit: Time limit in seconds for MILP subproblems
-
-    Returns:
-        Tuple of (solution, objective) or (None, inf) if no solution found
+    Alternates between:
+    1. Solving a smooth L2-penalized bounded NLP (with exact analytic gradient):
+           min f(x) + 0.5 * rho * sum_{i in I} (x_i - z_i)^2
+    2. Rounding / fix-and-optimize to recover an exact MINLP-feasible incumbent
+    3. Solving a MILP projection (including exact affine constraints, SOS1 constraints,
+       and optional OA cuts) to find the closest integer-feasible point to x_nlp.
     """
-    # Early exit if disabled
     if max_iterations <= 0:
         return None, float("inf")
 
     n_vars = len(problem_data.x0)
     x = problem_data.x0.copy()
+    if obj_grad is None:
+        obj_grad = (
+            problem_data.objective_grad
+            if problem_data.objective_grad is not None
+            else grad(obj_func)
+        )
+    if var_bounds is None:
+        var_bounds = extract_simple_bounds(problem_data)
 
-    simple_bounds = extract_simple_bounds(problem_data)
-    lb = np.full(n_vars, -1e8)
-    ub = np.full(n_vars, 1e8)
-    for idx, (lower, upper) in simple_bounds.items():
-        if lower > float("-inf"):
-            lb[idx] = lower
-        if upper < float("inf"):
-            ub[idx] = upper
+    lb = np.full(n_vars, -1e8, dtype=float)
+    ub = np.full(n_vars, 1e8, dtype=float)
+    scipy_bounds: List[Tuple[float | None, float | None]] = [(None, None)] * n_vars
+    for idx, (lower, upper) in var_bounds.items():
+        lo = None
+        hi = None
+        if lower is not None and np.isfinite(lower):
+            lb[idx] = float(lower)
+            lo = float(lower)
+        if upper is not None and np.isfinite(upper):
+            ub[idx] = float(upper)
+            hi = float(upper)
+        scipy_bounds[idx] = (lo, hi)
 
-    # Mark integer variables for MILP
     integrality = np.zeros(n_vars, dtype=int)
     for idx in int_indices:
-        integrality[idx] = 1  # 1 = integer variable
+        integrality[idx] = 1
+    int_idx_arr = np.asarray(int_indices, dtype=int)
 
-    best_x = None
+    # Extract exact affine constraints once for the MILP projection
+    affine_rows: List[Tuple[np.ndarray, float, float]] = []
+    nonlinear_cons: List[Dict] = []
+    for con in cons:
+        if "_affine_A" in con and "_affine_b" in con:
+            A_mat = con["_affine_A"]
+            b_vec = con["_affine_b"]
+            is_eq = con["type"] == "eq"
+            for i in range(A_mat.shape[0]):
+                rhs = -float(b_vec[i])
+                affine_rows.append((A_mat[i], rhs, rhs if is_eq else np.inf))
+        elif con.get("curvature") in (Curvature.CONSTANT, Curvature.AFFINE):
+            try:
+                J = np.asarray(con["jac"](x), dtype=float)
+                r0 = np.asarray(con["fun"](x), dtype=float).ravel()
+                if J.ndim == 1:
+                    J = J.reshape(1, -1)
+                b_vec = r0 - J @ x
+                is_eq = con["type"] == "eq"
+                for i in range(J.shape[0]):
+                    rhs = -float(b_vec[i])
+                    affine_rows.append((J[i], rhs, rhs if is_eq else np.inf))
+            except Exception:
+                nonlinear_cons.append(con)
+        else:
+            nonlinear_cons.append(con)
+
+    eff_method = (
+        nlp_method if nlp_method in ScipyBackend.SUPPORTED_METHODS else "SLSQP"
+    )
+    fp_nlp_maxiter = min(nlp_maxiter, 150)
+    min_opts = build_scipy_minimize_options(
+        eff_method, fp_nlp_maxiter, max(nlp_ftol, 1e-7), nlp_options
+    )
+
+    best_x: np.ndarray | None = None
     best_obj = float("inf")
+    z_int: np.ndarray | None = None
 
-    # Current integer target (updated each iteration)
-    z_int = None
-
-    # Cycle detection: track visited integer patterns
-    # Limit size to avoid memory issues in large problems
     max_visited_patterns = 1000
     visited_patterns: Set[tuple] = set()
-
-    # OA cuts accumulated during FP iterations (local to FP, not shared with B&B pool)
-    # This is intentional: FP is a self-contained heuristic that doesn't seed the main OA pool
     fp_oa_cuts: List[OACut] = []
 
-    # Penalty weight for distance term in NLP (capped to avoid numerical blowup)
     penalty = penalty_init
     max_penalty = 1e6
+    no_improve_iters = 0
 
     for iteration in range(max_iterations):
-        # Step 1: Solve NLP relaxation (with optional penalty toward z_int)
+        # Step 1: Solve bounded NLP (smooth L2^2 penalty with exact analytic gradient)
         try:
             if z_int is not None and penalty > 0:
-                # Add L1 penalty toward current integer target
-                # f(x) + penalty * sum(|x_i - z_int_i|) for integer indices
-                def penalized_obj(x_val):
-                    base_obj = obj_func(x_val)
-                    distance = sum(abs(x_val[i] - z_int[i]) for i in int_indices)
-                    return base_obj + penalty * distance
+                z_target = z_int[int_idx_arr].copy()
+                rho = float(penalty)
+
+                def penalized_obj(x_val, _zt=z_target, _rho=rho):
+                    diff = x_val[int_idx_arr] - _zt
+                    return obj_func(x_val) + 0.5 * _rho * np.sum(diff * diff)
+
+                def penalized_grad(x_val, _zt=z_target, _rho=rho):
+                    g = np.asarray(obj_grad(x_val), dtype=float).copy()
+                    g[int_idx_arr] += _rho * (x_val[int_idx_arr] - _zt)
+                    return g
 
                 minimize_kwargs = {
-                    "method": nlp_method,
+                    "method": eff_method,
+                    "bounds": scipy_bounds,
                     "constraints": cons,
-                    "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
+                    "options": dict(min_opts),
                 }
-                # Note: gradient of L1 penalty is discontinuous, so we skip jac
+                if eff_method in ScipyBackend.GRADIENT_METHODS:
+                    minimize_kwargs["jac"] = penalized_grad
                 result = minimize(penalized_obj, x, **minimize_kwargs)
             else:
                 minimize_kwargs = {
-                    "method": nlp_method,
+                    "method": eff_method,
+                    "bounds": scipy_bounds,
                     "constraints": cons,
-                    "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
+                    "options": dict(min_opts),
                 }
-                if nlp_method in ScipyBackend.GRADIENT_METHODS:
-                    minimize_kwargs["jac"] = grad(obj_func)
+                if eff_method in ScipyBackend.GRADIENT_METHODS:
+                    minimize_kwargs["jac"] = obj_grad
                 result = minimize(obj_func, x, **minimize_kwargs)
 
             if not result.success:
@@ -315,43 +421,35 @@ def feasibility_pump(
             logger.debug(f"Feasibility pump NLP solve failed: {e}")
             break
 
-        # Generate OA cuts at this NLP solution (if enabled)
-        if use_oa:
-            new_cuts = generate_oa_cuts(x_nlp, cons)
+        # Generate OA cuts on nonlinear constraints only (affine ones are already exact)
+        if use_oa and nonlinear_cons:
+            new_cuts = generate_oa_cuts(x_nlp, nonlinear_cons)
             fp_oa_cuts.extend(new_cuts)
-            # Keep cut pool manageable
             if len(fp_oa_cuts) > 100:
                 fp_oa_cuts = fp_oa_cuts[-100:]
 
-        # Step 2: Round to integer point (SOS1-aware)
+        # Step 2: Round to integer point (SOS1-aware & bound-safe)
         x_rounded = round_integers_sos1_aware(
-            x_nlp, int_indices, problem_data.sos1_groups
+            x_nlp, int_indices, problem_data.sos1_groups, var_bounds
         )
-
-        # Create pattern for cycle detection
         int_pattern = tuple(x_rounded[i] for i in int_indices)
 
-        # Check for cycle
         if int_pattern in visited_patterns:
-            # Cycle detected - apply random perturbation
             logger.debug(f"FP iteration {iteration}: cycle detected, perturbing")
             for idx in int_indices:
-                if np.random.random() < 0.3:  # Flip ~30% of integers
-                    # Flip binary or shift integer
+                if np.random.random() < 0.3:
                     if lb[idx] == 0 and ub[idx] == 1:
                         x_rounded[idx] = 1.0 - x_rounded[idx]
                     else:
                         x_rounded[idx] += np.random.choice([-1, 1])
                         x_rounded[idx] = np.clip(x_rounded[idx], lb[idx], ub[idx])
-            # Update pattern after perturbation
             int_pattern = tuple(x_rounded[i] for i in int_indices)
 
-        # Track pattern for cycle detection (with size limit)
         if len(visited_patterns) < max_visited_patterns:
             visited_patterns.add(int_pattern)
-        z_int = x_rounded.copy()  # Update integer target for next iteration
+        z_int = x_rounded.copy()
 
-        # Try fix-and-optimize: fix integers and solve for continuous
+        # Try fix-and-optimize at rounded integers
         fixed_x = round_and_fix(
             x_rounded,
             int_indices,
@@ -359,81 +457,90 @@ def feasibility_pump(
             problem_data,
             cons,
             nlp_method,
-            nlp_maxiter,
+            fp_nlp_maxiter,
             nlp_ftol,
+            obj_grad=obj_grad,
+            var_bounds=var_bounds,
+            nlp_options=nlp_options,
         )
 
         if fixed_x is not None:
-            # Found a feasible solution!
-            obj_val = obj_func(fixed_x)
-            obj = float(obj_val.item()) if hasattr(obj_val, "item") else float(obj_val)
-            if obj < best_obj:
+            obj = _eval_obj(obj_func, fixed_x)
+            if obj < best_obj - 1e-8:
                 best_x = fixed_x.copy()
                 best_obj = obj
+                no_improve_iters = 0
                 logger.debug(
                     f"FP iteration {iteration}: found feasible solution, obj={obj:.4e}"
                 )
-            # Continue to see if we can find better
-            # Increase penalty to stay near this good region (capped)
-            penalty = min(penalty * penalty_growth, max_penalty)
+            else:
+                no_improve_iters += 1
+            # Stop early once we have a feasible incumbent and stopped improving
+            if no_improve_iters >= 2:
+                break
 
-        # Step 3: Use MILP to find integer projection with OA cuts
+        # Step 3: MILP projection with exact affine constraints + SOS1 + optional OA cuts
         n_aux = len(int_indices)
         n_total = n_vars + n_aux
+        c = np.zeros(n_total, dtype=float)
+        c[n_vars:] = 1.0
 
-        # Objective: minimize L1 distance to NLP solution point
-        c = np.zeros(n_total)
-        c[n_vars:] = 1.0  # Auxiliary distance terms
-
-        # Bounds
         lb_ext = np.concatenate([lb, np.zeros(n_aux)])
         ub_ext = np.concatenate([ub, np.full(n_aux, 1e8)])
-
-        # Integrality
         integrality_ext = np.concatenate([integrality, np.zeros(n_aux, dtype=int)])
 
-        # Build constraint matrix
         A_rows = []
         b_lower = []
         b_upper = []
 
-        # Distance constraints: |x_i - x_nlp_i| <= d_i
+        # |x_i - x_nlp_i| <= d_i
         for aux_idx, orig_idx in enumerate(int_indices):
-            # d_i - x_i >= -x_nlp_i
-            row1 = np.zeros(n_total)
+            row1 = np.zeros(n_total, dtype=float)
             row1[orig_idx] = -1.0
             row1[n_vars + aux_idx] = 1.0
             A_rows.append(row1)
-            b_lower.append(-x_nlp[orig_idx])
+            b_lower.append(-float(x_nlp[orig_idx]))
             b_upper.append(np.inf)
 
-            # d_i + x_i >= x_nlp_i
-            row2 = np.zeros(n_total)
+            row2 = np.zeros(n_total, dtype=float)
             row2[orig_idx] = 1.0
             row2[n_vars + aux_idx] = 1.0
             A_rows.append(row2)
-            b_lower.append(x_nlp[orig_idx])
+            b_lower.append(float(x_nlp[orig_idx]))
             b_upper.append(np.inf)
 
-        # Add OA cuts (linearized constraints)
+        # Always include exact affine problem constraints!
+        for coeff, blo, bhi in affine_rows:
+            row = np.concatenate([coeff, np.zeros(n_aux)])
+            A_rows.append(row)
+            b_lower.append(blo)
+            b_upper.append(bhi)
+
+        # Include SOS1 constraints explicitly if present
+        if problem_data.sos1_groups:
+            for group in problem_data.sos1_groups:
+                row = np.zeros(n_total, dtype=float)
+                for idx in group:
+                    row[idx] = 1.0
+                A_rows.append(row)
+                b_lower.append(1.0)
+                b_upper.append(1.0)
+
+        # Add OA cuts from nonlinear inequality constraints (when enabled)
         for cut in fp_oa_cuts:
-            if len(cut.coefficients) == n_vars:
-                # Extend coefficients for auxiliary variables (zeros)
+            if not cut.is_equality and len(cut.coefficients) == n_vars:
                 row = np.concatenate([cut.coefficients, np.zeros(n_aux)])
                 A_rows.append(row)
                 b_lower.append(cut.rhs)
-                b_upper.append(np.inf if not cut.is_equality else cut.rhs)
+                b_upper.append(np.inf)
 
-        if A_rows:
-            A = np.array(A_rows)
-            milp_constraints = LinearConstraint(A, b_lower, b_upper)
-        else:
-            milp_constraints = None
+        milp_constraints = (
+            LinearConstraint(np.asarray(A_rows, dtype=float), b_lower, b_upper)
+            if A_rows
+            else None
+        )
 
         try:
-            # MILP projection to find integer point closest to NLP solution
-            # Note: These MILP solves are not counted in BBStats.lp_solves since
-            # FP runs during initial heuristics before B&B stats are tracked
             milp_result = milp(
                 c=c,
                 constraints=milp_constraints,
@@ -441,21 +548,40 @@ def feasibility_pump(
                 bounds=Bounds(lb_ext, ub_ext),
                 options={"time_limit": time_limit},
             )
-            if milp_result.success:
-                x = milp_result.x[:n_vars]
+            if milp_result.success and milp_result.x is not None:
+                x_proj = milp_result.x[:n_vars].copy()
+                # Also immediately test the MILP-projected integer point via fix-and-optimize!
+                proj_fixed = round_and_fix(
+                    x_proj,
+                    int_indices,
+                    int_indices_set,
+                    problem_data,
+                    cons,
+                    nlp_method,
+                    fp_nlp_maxiter,
+                    nlp_ftol,
+                    obj_grad=obj_grad,
+                    var_bounds=var_bounds,
+                    nlp_options=nlp_options,
+                )
+                if proj_fixed is not None:
+                    p_obj = _eval_obj(obj_func, proj_fixed)
+                    if p_obj < best_obj - 1e-8:
+                        best_x = proj_fixed.copy()
+                        best_obj = p_obj
+                        no_improve_iters = 0
+                z_int = np.round(x_proj)
+                x = x_proj
             else:
-                # MILP failed, use NLP solution with small perturbation
                 x = x_nlp.copy()
                 for idx in int_indices:
                     x[idx] += np.random.uniform(-0.1, 0.1)
         except Exception as e:
-            # MILP not available or failed, use perturbation
             logger.debug(f"Feasibility pump MILP projection failed: {e}")
             x = x_nlp.copy()
             for idx in int_indices:
                 x[idx] += np.random.uniform(-0.1, 0.1)
 
-        # Increase penalty for next iteration (capped to avoid numerical issues)
         penalty = min(penalty * penalty_growth, max_penalty)
 
     return best_x, best_obj
@@ -470,55 +596,78 @@ def round_and_fix(
     nlp_method: str = "SLSQP",
     nlp_maxiter: int = 1000,
     nlp_ftol: float = DEFAULT_NLP_FTOL,
+    obj_grad: Callable | None = None,
+    var_bounds: Dict[int, Tuple[float, float]] | None = None,
+    nlp_options: Dict[str, object] | None = None,
 ) -> np.ndarray | None:
-    """Round integer variables and solve NLP for continuous variables.
+    """Round integer variables and solve NLP for remaining continuous variables.
 
-    Handles SOS1 constraints from indicator variable reformulation:
-    for each SOS1 group, sets the indicator with highest value to 1
-    and all others to 0, ensuring sum(r) == 1 is satisfied.
+    Fast path: if all variables are integer, skips the NLP call entirely and
+    checks constraint + bound feasibility directly (also avoids COBYLA 0-dim crash).
     """
-    from ..scipy_backend import ScipyBackend
+    if var_bounds is None:
+        var_bounds = extract_simple_bounds(problem_data)
 
-    # Round integer variables (SOS1-aware)
-    x_fixed = round_integers_sos1_aware(x, int_indices, problem_data.sos1_groups)
+    x_fixed = round_integers_sos1_aware(
+        x, int_indices, problem_data.sos1_groups, var_bounds
+    )
+    n = len(x_fixed)
 
-    # Fix integer variables by setting their bounds to the rounded value
-    n = len(x)
-    bounds = []
+    # Fast path: pure-integer problem -> no continuous variables to optimize!
+    if len(int_indices_set) >= n:
+        if _check_feasibility(x_fixed, cons, var_bounds, tol=DEFAULT_CON_TOL):
+            return x_fixed
+        return None
+
+    # Build bounds respecting both continuous variable bounds and fixed integers
+    bounds: List[Tuple[float | None, float | None]] = []
     for i in range(n):
         if i in int_indices_set:
-            bounds.append((x_fixed[i], x_fixed[i]))  # Fixed
+            val = float(x_fixed[i])
+            bounds.append((val, val))
+        elif i in var_bounds:
+            lo, hi = var_bounds[i]
+            bounds.append(
+                (
+                    None if (lo is None or not np.isfinite(lo)) else float(lo),
+                    None if (hi is None or not np.isfinite(hi)) else float(hi),
+                )
+            )
         else:
             bounds.append((None, None))
 
-    # Use objective from problem_data
     obj_func = problem_data.objective_fn
+    if obj_grad is None:
+        obj_grad = (
+            problem_data.objective_grad
+            if problem_data.objective_grad is not None
+            else grad(obj_func)
+        )
+
+    eff_method = (
+        nlp_method if nlp_method in ScipyBackend.SUPPORTED_METHODS else "SLSQP"
+    )
+    min_opts = build_scipy_minimize_options(
+        eff_method, min(nlp_maxiter, 250), nlp_ftol, nlp_options
+    )
 
     try:
         minimize_kwargs = {
-            "method": nlp_method,
+            "method": eff_method,
             "bounds": bounds,
             "constraints": cons,
-            "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
+            "options": min_opts,
         }
-        if nlp_method in ScipyBackend.GRADIENT_METHODS:
-            minimize_kwargs["jac"] = grad(obj_func)
+        if eff_method in ScipyBackend.GRADIENT_METHODS:
+            minimize_kwargs["jac"] = obj_grad
         result = minimize(obj_func, x_fixed, **minimize_kwargs)
-        if result.success:
-            # Verify feasibility
-            feasible = True
-            for con in cons:
-                val = con["fun"](result.x)
-                if con["type"] == "eq":
-                    if np.any(np.abs(val) > DEFAULT_INT_TOL):
-                        feasible = False
-                        break
-                else:  # ineq
-                    if np.any(val < -DEFAULT_INT_TOL):
-                        feasible = False
-                        break
-            if feasible:
-                return result.x
+        if result.success and result.x is not None:
+            x_cand = np.asarray(result.x, dtype=float).copy()
+            # Ensure fixed integers are exact
+            for idx in int_indices:
+                x_cand[idx] = x_fixed[idx]
+            if _check_feasibility(x_cand, cons, var_bounds, tol=DEFAULT_CON_TOL):
+                return x_cand
     except Exception as e:
         logger.warning(f"Round-and-fix NLP failed: {e}")
 

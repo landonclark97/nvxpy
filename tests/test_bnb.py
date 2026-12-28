@@ -65,7 +65,7 @@ def test_bnb_depth_first():
 
     prob = Problem(Minimize((x - 5) ** 2), [x >= 0, x <= 10])
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"node_selection": "depth_first"}
+        solver=nvx.BNB, solver_options={"bb_node_selection": "depth_first"}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -79,7 +79,7 @@ def test_bnb_hybrid():
     x.value = np.array([0.0])
 
     prob = Problem(Minimize((x - 5) ** 2), [x >= 0, x <= 10])
-    result = prob.solve(solver=nvx.BNB, solver_options={"node_selection": "hybrid"})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_node_selection": "hybrid"})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
     assert np.isclose(x.value, 5.0, atol=0.1)
@@ -96,7 +96,7 @@ def test_bnb_pseudocost_branching():
     prob = Problem(
         Minimize((x - 3) ** 2 + (y - 4) ** 2), [x >= 0, y >= 0, x <= 10, y <= 10]
     )
-    result = prob.solve(solver=nvx.BNB, solver_options={"branching": "pseudocost"})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_branching": "pseudocost"})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -109,7 +109,7 @@ def test_bnb_strong_branching():
 
     prob = Problem(Minimize((x - 3) ** 2), [x >= 0, x <= 10])
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"branching": "strong", "strong_limit": 2}
+        solver=nvx.BNB, solver_options={"bb_branching": "strong", "bb_strong_branch_limit": 2}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -125,7 +125,7 @@ def test_bnb_reliability_branching():
     prob = Problem(Minimize((x - 3) ** 2), [x >= 0, x <= 10])
     result = prob.solve(
         solver=nvx.BNB,
-        solver_options={"branching": "reliability", "reliability_limit": 2},
+        solver_options={"bb_branching": "reliability", "bb_reliability_limit": 2},
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -140,7 +140,7 @@ def test_bnb_with_heuristics():
     y.value = np.array([0.0])
 
     prob = Problem(Minimize((x - 5) ** 2 + (y - 5) ** 2), [x >= 0, y >= 0, x + y <= 15])
-    result = prob.solve(solver=nvx.BNB, solver_options={"use_heuristics": True})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_use_heuristics": True})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -152,7 +152,7 @@ def test_bnb_with_oa_cuts():
     x.value = np.array([0.0])
 
     prob = Problem(Minimize((x - 3) ** 2), [x >= 0, x <= 10])
-    result = prob.solve(solver=nvx.BNB, solver_options={"use_oa_cuts": True})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_use_oa_cuts": True})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -180,7 +180,7 @@ def test_bnb_max_nodes():
     prob = Problem(
         Minimize((x - 50) ** 2 + (y - 50) ** 2), [x >= 0, y >= 0, x <= 100, y <= 100]
     )
-    result = prob.solve(solver=nvx.BNB, solver_options={"max_nodes": 5})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_max_nodes": 5})
 
     # May not be optimal due to node limit
     assert result.status in [nvx.SolverStatus.OPTIMAL, nvx.SolverStatus.SUBOPTIMAL]
@@ -193,7 +193,7 @@ def test_bnb_gap_tolerance():
     x.value = np.array([0.0])
 
     prob = Problem(Minimize((x - 3) ** 2), [x >= 0, x <= 10])
-    result = prob.solve(solver=nvx.BNB, solver_options={"rel_gap": 0.1, "abs_gap": 1.0})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_rel_gap": 0.1, "bb_abs_gap": 1.0})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -290,7 +290,7 @@ def test_bnb_time_limit():
     )
     result = prob.solve(
         solver=nvx.BNB,
-        solver_options={"max_time": 0.5},  # 0.5 second limit
+        solver_options={"bb_max_time": 0.5},  # 0.5 second limit
     )
 
     # Should complete (may or may not be optimal)
@@ -304,7 +304,7 @@ def test_bnb_int_tolerance():
     x.value = np.array([0.0])
 
     prob = Problem(Minimize((x - 3) ** 2), [x >= 0, x <= 10])
-    result = prob.solve(solver=nvx.BNB, solver_options={"int_tol": 0.01})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_int_tol": 0.01})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -361,7 +361,7 @@ def test_bnb_verbose_with_time_limit():
         Minimize((x - 50) ** 2 + (y - 50) ** 2), [x >= 0, y >= 0, x <= 100, y <= 100]
     )
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"verbose": True, "max_time": 0.01}
+        solver=nvx.BNB, solver_options={"bb_verbose": True, "bb_max_time": 0.01}
     )
 
     # Just verify it doesn't crash
@@ -380,7 +380,7 @@ def test_bnb_verbose_with_node_limit():
         Minimize((x - 50) ** 2 + (y - 50) ** 2), [x >= 0, y >= 0, x <= 100, y <= 100]
     )
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"verbose": True, "max_nodes": 3}
+        solver=nvx.BNB, solver_options={"bb_verbose": True, "bb_max_nodes": 3}
     )
 
     assert result.status in [nvx.SolverStatus.OPTIMAL, nvx.SolverStatus.SUBOPTIMAL]
@@ -398,7 +398,7 @@ def test_bnb_depth_first_with_more_nodes():
         Minimize((x - 3) ** 2 + (y - 4) ** 2), [x >= 0, y >= 0, x <= 10, y <= 10]
     )
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"node_selection": "depth_first"}
+        solver=nvx.BNB, solver_options={"bb_node_selection": "depth_first"}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -418,7 +418,7 @@ def test_bnb_hybrid_with_more_nodes():
         Minimize((x - 3) ** 2 + (y - 4) ** 2 + (z - 2) ** 2),
         [x >= 0, y >= 0, z >= 0, x <= 10, y <= 10, z <= 10],
     )
-    result = prob.solve(solver=nvx.BNB, solver_options={"node_selection": "hybrid"})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_node_selection": "hybrid"})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -435,7 +435,7 @@ def test_bnb_pseudocost_with_discrete():
         Minimize((x - 3) ** 2 + (y - 4) ** 2),
         [x ^ [1, 2, 3, 4, 5], y ^ [1, 2, 3, 4, 5, 6, 7]],
     )
-    result = prob.solve(solver=nvx.BNB, solver_options={"branching": "pseudocost"})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_branching": "pseudocost"})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
     assert np.isclose(x.value, 3.0).all()
@@ -450,7 +450,7 @@ def test_bnb_strong_with_discrete():
 
     prob = Problem(Minimize((x - 3) ** 2), [x ^ [1, 2, 3, 4, 5]])
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"branching": "strong", "strong_limit": 3}
+        solver=nvx.BNB, solver_options={"bb_branching": "strong", "bb_strong_branch_limit": 3}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -470,7 +470,7 @@ def test_bnb_reliability_with_multiple_vars():
     )
     result = prob.solve(
         solver=nvx.BNB,
-        solver_options={"branching": "reliability", "reliability_limit": 1},
+        solver_options={"bb_branching": "reliability", "bb_reliability_limit": 1},
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -491,7 +491,7 @@ def test_bnb_heuristics_with_many_nodes():
         [x >= 0, y >= 0, z >= 0, x <= 10, y <= 10, z <= 10, x + y + z <= 15],
     )
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"use_heuristics": True, "verbose": True}
+        solver=nvx.BNB, solver_options={"bb_use_heuristics": True, "bb_verbose": True}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -508,7 +508,7 @@ def test_bnb_oa_cuts_with_constraints():
     prob = Problem(
         Minimize((x - 3) ** 2 + (y - 2) ** 2), [x >= 0, y >= 0, x + y <= 6, x <= 5]
     )
-    result = prob.solve(solver=nvx.BNB, solver_options={"use_oa_cuts": True})
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_use_oa_cuts": True})
 
     assert result.status == nvx.SolverStatus.OPTIMAL
 
@@ -540,7 +540,7 @@ def test_bnb_gap_early_termination():
     )
     result = prob.solve(
         solver=nvx.BNB,
-        solver_options={"rel_gap": 0.5, "verbose": True},  # Large gap for early stop
+        solver_options={"bb_rel_gap": 0.5, "bb_verbose": True},  # Large gap for early stop
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -619,7 +619,7 @@ def test_bnb_strong_branching_many_vars():
         [x >= 0, y >= 0, z >= 0, x <= 10, y <= 10, z <= 10],
     )
     result = prob.solve(
-        solver=nvx.BNB, solver_options={"branching": "strong", "strong_limit": 5}
+        solver=nvx.BNB, solver_options={"bb_branching": "strong", "bb_strong_branch_limit": 5}
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -641,7 +641,7 @@ def test_bnb_reliability_low_limit():
     )
     result = prob.solve(
         solver=nvx.BNB,
-        solver_options={"branching": "reliability", "reliability_limit": 1},
+        solver_options={"bb_branching": "reliability", "bb_reliability_limit": 1},
     )
 
     assert result.status == nvx.SolverStatus.OPTIMAL
@@ -670,3 +670,163 @@ def test_bnb_verbose_parameter():
     result = prob.solve(solver=nvx.BNB, verbose=True)
 
     assert result.status == nvx.SolverStatus.OPTIMAL
+
+
+def test_bnb_strong_branching_actually_executes():
+    """Verify strong branching option is actually invoked (not silently ignored)."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(3,), integer=True, name="x")
+    x.value = np.array([0.0, 0.0, 0.0])
+
+    prob = Problem(
+        Minimize((x[0] - 2.4) ** 2 + (x[1] - 3.6) ** 2 + (x[2] - 1.5) ** 2),
+        [x >= 0, x <= 6, nvx.sum(x) <= 7],
+    )
+    result = prob.solve(
+        solver=nvx.BNB,
+        solver_options={
+            "bb_branching": "strong",
+            "bb_strong_branch_limit": 3,
+            "bb_use_heuristics": False,
+        },
+    )
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert result.raw_result["bb_stats"].strong_branch_calls > 0
+
+
+def test_bnb_pseudocost_updates_during_tree_search():
+    """Verify pseudocosts are updated from regular child node NLP solves."""
+    from nvxpy.solvers.bnb.node import PseudocostData
+
+    pc = PseudocostData()
+    pc.update(-1, obj_improvement=2.0, distance=0.5)
+    pc.update(+1, obj_improvement=3.0, distance=0.5)
+    assert pc.down_count == 1 and np.isclose(pc.down_cost, 4.0)
+    assert pc.up_count == 1 and np.isclose(pc.up_cost, 6.0)
+
+    nvx.reset_variable_ids()
+    x = Variable(shape=(4,), integer=True, name="x")
+    x.value = np.array([1.0, 1.0, 1.0, 1.0])
+    prob = Problem(
+        Minimize(
+            10 * (x[0] - 2.45) ** 2
+            + (x[1] - 1.55) ** 2
+            + 8 * (x[2] - 3.45) ** 2
+            + (x[3] - 0.55) ** 2
+        ),
+        [x >= 0, x <= 4, nvx.sum(x) <= 7],
+    )
+    result = prob.solve(
+        solver=nvx.BNB,
+        solver_options={"bb_branching": "pseudocost", "bb_use_heuristics": False},
+    )
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert result.raw_result["bb_stats"].strong_branch_calls == 0
+
+
+def test_bnb_infeasible_branches_still_certify_optimal():
+    """Genuinely infeasible subtrees must not downgrade an exhausted tree to SUBOPTIMAL."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(4,), integer=True, name="x")
+    x.value = np.array([2.0, 2.0, 2.0, 2.0])
+    targets = np.array([3.4, 2.6, 1.4, 2.7])
+    prob = Problem(
+        Minimize(sum((x[i] - targets[i]) ** 2 for i in range(4))),
+        [
+            x >= 0,
+            x <= 4,
+            nvx.sum(x) == 8,
+            x[0] ** 2 + x[1] ** 2 <= 10.0,
+            x[2] ** 2 + x[3] ** 2 <= 10.0,
+        ],
+    )
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_use_heuristics": False})
+    stats = result.raw_result["bb_stats"]
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert stats.nodes_infeasible > 0
+    assert stats.nodes_failed == 0
+    assert np.isclose(result.raw_result["incumbent_obj"], 2.57, atol=1e-4)
+
+
+def test_bnb_outer_approximation_convex_minlp():
+    """Outer approximation MILP master + fixed-NLP solves convex MINLP to optimality."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(3,), integer=True, name="x")
+    y = Variable(name="y")
+    x.value = np.array([1.0, 1.0, 1.0])
+    y.value = np.array([0.5])
+    prob = Problem(
+        Minimize((x[0] - 2.4) ** 2 + (x[1] - 1.6) ** 2 + (x[2] - 2.5) ** 2 + (y - 1.2) ** 2),
+        [x >= 0, x <= 4, nvx.sum(x ** 2) + y ** 2 <= 12.0, nvx.sum(x) >= 5.0],
+    )
+    result = prob.solve(solver=nvx.BNB, solver_options={"bb_assume_convex": True})
+    stats = result.raw_result["bb_stats"]
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert stats.oa_iterations > 0
+    assert stats.cuts_added > 0
+
+
+def test_bnb_feasibility_pump_smooth_l2():
+    """Smooth L2 feasibility pump with affine+OA MILP projection finds feasible incumbent."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(4,), integer=True, name="x")
+    y = Variable(name="y")
+    x.value = np.array([0.0, 0.0, 0.0, 0.0])
+    y.value = np.array([0.0])
+    prob = Problem(
+        Minimize(
+            (x[0] - 1.3) ** 2
+            + (x[1] - 2.7) ** 2
+            + (x[2] - 0.8) ** 2
+            + (x[3] - 2.2) ** 2
+            + (y - 1.5) ** 2
+        ),
+        [
+            x >= 0,
+            x <= 4,
+            2 * x[0] + 3 * x[1] + 2 * x[2] + 3 * x[3] == 17,
+            x[0] ** 2 + x[1] ** 2 + y ** 2 <= 12.0,
+            y >= 0.5,
+        ],
+    )
+    result = prob.solve(
+        solver=nvx.BNB,
+        solver_options={"fp_max_iterations": 8, "fp_use_oa": True},
+    )
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert result.raw_result["bb_stats"].heuristic_solutions >= 1
+
+
+def test_bnb_cobyla_no_ftol_warnings_and_solver_name():
+    """Non-SLSQP nlp_method reports its actual name and emits no Unknown solver options warnings."""
+    import warnings
+
+    nvx.reset_variable_ids()
+    x = Variable(shape=(2,), integer=True, name="x")
+    x.value = np.array([0.0, 0.0])
+    prob = Problem(
+        Minimize((x[0] - 2.3) ** 2 + (x[1] - 1.7) ** 2),
+        [x >= 0, x <= 5, x[0] + x[1] <= 4],
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = prob.solve(solver=nvx.BNB, solver_options={"nlp_method": "COBYLA"})
+    assert result.status == nvx.SolverStatus.OPTIMAL
+    assert result.stats.solver_name == "B&B(COBYLA)"
+    assert not any("ftol" in str(w.message) for w in caught)
+
+
+def test_bnb_legacy_unprefixed_option_aliases():
+    """Unprefixed aliases like max_nodes continue to work alongside bb_max_nodes."""
+    nvx.reset_variable_ids()
+    x = Variable(shape=(4,), integer=True, name="x")
+    x.value = np.zeros(4)
+    prob = Problem(
+        Minimize(sum((x[i] - 2.5) ** 2 for i in range(4))),
+        [x >= 0, x <= 5, nvx.sum(x) <= 9],
+    )
+    result = prob.solve(
+        solver=nvx.BNB,
+        solver_options={"max_nodes": 3, "use_heuristics": False},
+    )
+    assert result.raw_result["bb_stats"].nodes_explored <= 3

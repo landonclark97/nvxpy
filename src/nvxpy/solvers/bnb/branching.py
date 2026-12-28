@@ -24,6 +24,7 @@ import autograd.numpy as np
 from scipy.optimize import minimize
 
 from .node import BBStats, BranchingStrategy, PseudocostData
+from .utils import build_scipy_minimize_options
 from ...constants import DEFAULT_BRANCH_FTOL
 
 logger = logging.getLogger(__name__)
@@ -45,6 +46,7 @@ def select_branching_variable(
     nlp_method: str = "SLSQP",
     nlp_maxiter: int = 100,
     nlp_ftol: float = DEFAULT_BRANCH_FTOL,
+    nlp_options: Dict[str, object] | None = None,
 ) -> Tuple[int, float]:
     """Select branching variable based on strategy."""
     if strategy == BranchingStrategy.MOST_FRACTIONAL:
@@ -54,8 +56,10 @@ def select_branching_variable(
         return pseudocost_branching(violations, pseudocosts)
 
     elif strategy == BranchingStrategy.STRONG:
+        # Rank candidates by fractionality before capping at strong_limit
+        ordered = sorted(violations, key=lambda iv: _fractionality_score(iv[1]))
         return strong_branching(
-            violations[:strong_limit],
+            ordered[:strong_limit],
             x,
             obj,
             obj_func,
@@ -67,10 +71,10 @@ def select_branching_variable(
             nlp_maxiter,
             nlp_ftol,
             pseudocosts,
+            nlp_options,
         )
 
     else:  # RELIABILITY
-        # Use strong branching for unreliable variables
         unreliable = [
             (idx, val)
             for idx, val in violations
@@ -80,7 +84,8 @@ def select_branching_variable(
             )
         ]
         if unreliable:
-            candidates = unreliable[:strong_limit]
+            ordered = sorted(unreliable, key=lambda iv: _fractionality_score(iv[1]))
+            candidates = ordered[:strong_limit]
             return strong_branching(
                 candidates,
                 x,
@@ -94,6 +99,7 @@ def select_branching_variable(
                 nlp_maxiter,
                 nlp_ftol,
                 pseudocosts,
+                nlp_options,
             )
         else:
             return pseudocost_branching(violations, pseudocosts)
@@ -120,30 +126,44 @@ def most_fractional_branching(
 def _fractionality_score(val: float) -> float:
     """Compute fractionality score (lower = more fractional = better to branch).
 
-    Score is 0.5 - |frac - 0.5|, so values closest to 0.5 get the lowest score
-    (i.e., most fractional, best to branch on).
+    Score is |0.5 - |val - round(val)||, so values closest to 0.5 get 0.0.
     """
     return abs(0.5 - abs(val - round(val)))
+
+
+def _global_average_pseudocosts(
+    pseudocosts: Dict[int, PseudocostData],
+) -> Tuple[float, float]:
+    """Compute global average observed down/up pseudocosts (fallback to 1.0)."""
+    down_obs = [pc.down_cost for pc in pseudocosts.values() if pc.down_count > 0]
+    up_obs = [pc.up_cost for pc in pseudocosts.values() if pc.up_count > 0]
+    avg_down = float(np.mean(down_obs)) if down_obs else 1.0
+    avg_up = float(np.mean(up_obs)) if up_obs else 1.0
+    return avg_down, avg_up
 
 
 def pseudocost_branching(
     violations: List[Tuple[int, float]],
     pseudocosts: Dict[int, PseudocostData],
 ) -> Tuple[int, float]:
-    """Select variable with best pseudocost score."""
+    """Select variable with best pseudocost score (using observed average for unseen vars)."""
+    avg_down, avg_up = _global_average_pseudocosts(pseudocosts)
+
     best_idx = violations[0][0]
     best_val = violations[0][1]
     best_score = float("-inf")
 
     for idx, val in violations:
         pc = pseudocosts[idx]
+        d_cost = pc.down_cost if pc.down_count > 0 else avg_down
+        u_cost = pc.up_cost if pc.up_count > 0 else avg_up
 
-        # Standard integer branching distances
-        down_dist = val - np.floor(val)
-        up_dist = np.ceil(val) - val
+        down_dist = val - float(np.floor(val))
+        up_dist = float(np.ceil(val)) - val
 
-        down_score = pc.down_cost * down_dist
-        up_score = pc.up_cost * up_dist
+        down_score = d_cost * down_dist
+        up_score = u_cost * up_dist
+        # Product-like robust score (Achterberg): favors balanced high improvements on both sides
         score = min(down_score, up_score) + 0.1 * max(down_score, up_score)
 
         if score > best_score:
@@ -167,6 +187,7 @@ def strong_branching(
     nlp_maxiter: int = 100,
     nlp_ftol: float = DEFAULT_BRANCH_FTOL,
     pseudocosts: Dict[int, PseudocostData] | None = None,
+    nlp_options: Dict[str, object] | None = None,
 ) -> Tuple[int, float]:
     """
     Evaluate candidates by solving child NLPs and update pseudocosts.
@@ -176,99 +197,77 @@ def strong_branching(
     """
     from ..scipy_backend import ScipyBackend
 
+    # For IPOPT or unsupported scipy methods inside strong branching, fall back to SLSQP
+    sb_method = nlp_method if nlp_method in ScipyBackend.SUPPORTED_METHODS else "SLSQP"
+    min_opts = build_scipy_minimize_options(sb_method, nlp_maxiter, nlp_ftol, nlp_options)
+
     best_idx = candidates[0][0]
     best_val = candidates[0][1]
     best_score = float("-inf")
 
     for idx, val in candidates:
-        current_lb, current_ub = (
-            bounds[idx] if bounds[idx] != (None, None) else (-1e8, 1e8)
-        )
-        current_lb = current_lb if current_lb is not None else -1e8
-        current_ub = current_ub if current_ub is not None else 1e8
+        current_lb, current_ub = bounds[idx]
+        fl = float(np.floor(val))
+        ce = float(np.ceil(val))
 
-        # Standard integer branching
         down_bounds = list(bounds)
-        down_bounds[idx] = (current_lb, np.floor(val))
+        down_bounds[idx] = (current_lb, fl if current_ub is None else min(current_ub, fl))
         x0_down = x.copy()
-        x0_down[idx] = np.floor(val)
+        x0_down[idx] = fl
 
         up_bounds = list(bounds)
-        up_bounds[idx] = (np.ceil(val), current_ub)
+        up_bounds[idx] = (ce if current_lb is None else max(current_lb, ce), current_ub)
         x0_up = x.copy()
-        x0_up[idx] = np.ceil(val)
+        x0_up[idx] = ce
 
         # Solve down branch
-        try:
-            minimize_kwargs = {
-                "method": nlp_method,
-                "bounds": down_bounds,
-                "constraints": cons,
-                "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
-            }
-            if nlp_method in ScipyBackend.GRADIENT_METHODS:
-                minimize_kwargs["jac"] = obj_grad
-            res_down = minimize(obj_func, x0_down, **minimize_kwargs)
-            down_obj = res_down.fun if res_down.success else float("inf")
-        except Exception as e:
-            logger.debug(f"Strong branching down-solve failed: {e}")
-            down_obj = float("inf")
-        stats.strong_branch_calls += 1
+        down_obj = float("inf")
+        if down_bounds[idx][0] is None or down_bounds[idx][0] <= down_bounds[idx][1] + 1e-9:
+            try:
+                minimize_kwargs = {
+                    "method": sb_method,
+                    "bounds": down_bounds,
+                    "constraints": cons,
+                    "options": dict(min_opts),
+                }
+                if sb_method in ScipyBackend.GRADIENT_METHODS:
+                    minimize_kwargs["jac"] = obj_grad
+                res_down = minimize(obj_func, x0_down, **minimize_kwargs)
+                down_obj = float(np.ravel(res_down.fun)[0]) if res_down.success else float("inf")
+            except Exception as e:
+                logger.debug(f"Strong branching down-solve failed: {e}")
+            stats.strong_branch_calls += 1
 
         # Solve up branch
-        try:
-            minimize_kwargs = {
-                "method": nlp_method,
-                "bounds": up_bounds,
-                "constraints": cons,
-                "options": {"maxiter": nlp_maxiter, "ftol": nlp_ftol},
-            }
-            if nlp_method in ScipyBackend.GRADIENT_METHODS:
-                minimize_kwargs["jac"] = obj_grad
-            res_up = minimize(obj_func, x0_up, **minimize_kwargs)
-            up_obj = res_up.fun if res_up.success else float("inf")
-        except Exception as e:
-            logger.debug(f"Strong branching up-solve failed: {e}")
-            up_obj = float("inf")
-        stats.strong_branch_calls += 1
+        up_obj = float("inf")
+        if up_bounds[idx][1] is None or up_bounds[idx][0] <= up_bounds[idx][1] + 1e-9:
+            try:
+                minimize_kwargs = {
+                    "method": sb_method,
+                    "bounds": up_bounds,
+                    "constraints": cons,
+                    "options": dict(min_opts),
+                }
+                if sb_method in ScipyBackend.GRADIENT_METHODS:
+                    minimize_kwargs["jac"] = obj_grad
+                res_up = minimize(obj_func, x0_up, **minimize_kwargs)
+                up_obj = float(np.ravel(res_up.fun)[0]) if res_up.success else float("inf")
+            except Exception as e:
+                logger.debug(f"Strong branching up-solve failed: {e}")
+            stats.strong_branch_calls += 1
 
-        # Score: product of improvements (encourages balanced branches)
-        # IMPORTANT: If NLP solve failed (obj = inf), treat as zero improvement.
-        # Failed solves provide no information and should NOT be rewarded with
-        # infinite scores, which would cause the solver to prefer branching on
-        # variables that cause failures.
-        if np.isfinite(down_obj):
-            down_imp = max(0, down_obj - obj)
-        else:
-            down_imp = 0.0  # No information from failed solve
-
-        if np.isfinite(up_obj):
-            up_imp = max(0, up_obj - obj)
-        else:
-            up_imp = 0.0  # No information from failed solve
+        down_imp = max(0.0, down_obj - obj) if np.isfinite(down_obj) else 0.0
+        up_imp = max(0.0, up_obj - obj) if np.isfinite(up_obj) else 0.0
 
         score = min(down_imp, up_imp) + 0.1 * max(down_imp, up_imp)
 
         # Update pseudocosts from strong branching results
         if pseudocosts is not None and idx in pseudocosts:
             pc = pseudocosts[idx]
-
-            down_dist = val - np.floor(val)
-            up_dist = np.ceil(val) - val
-
-            # Update down pseudocost
-            if down_obj < float("inf") and down_dist > 1e-6:
-                unit_cost = down_imp / down_dist
-                pc.down_cost = (pc.down_cost * pc.down_count + unit_cost) / (
-                    pc.down_count + 1
-                )
-                pc.down_count += 1
-
-            # Update up pseudocost
-            if up_obj < float("inf") and up_dist > 1e-6:
-                unit_cost = up_imp / up_dist
-                pc.up_cost = (pc.up_cost * pc.up_count + unit_cost) / (pc.up_count + 1)
-                pc.up_count += 1
+            if np.isfinite(down_obj):
+                pc.update(-1, down_imp, val - fl)
+            if np.isfinite(up_obj):
+                pc.update(+1, up_imp, ce - val)
 
         if score > best_score:
             best_idx = idx

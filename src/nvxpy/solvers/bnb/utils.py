@@ -2,7 +2,7 @@
 Utility Functions for Branch-and-Bound
 
 This module contains utility functions shared across the B&B implementation,
-including bound extraction, constraint handling, and node management.
+including bound extraction, constraint handling, affine fast-paths, and node management.
 """
 
 from __future__ import annotations
@@ -14,10 +14,39 @@ import autograd.numpy as np
 from autograd import jacobian
 
 from ...constants import Curvature, DEFAULT_NEAR_ZERO
-from ..base import ProblemData
+from ..base import (
+    ProblemData,
+    is_simple_bound_constraint,
+    wrap_projection_constraint,
+)
 from .node import BBNode
 
 logger = logging.getLogger(__name__)
+
+# SciPy methods that accept the `ftol` option in minimize(..., options=...)
+_FTOL_METHODS = {"SLSQP", "L-BFGS-B", "TNC", "Powell"}
+
+
+def build_scipy_minimize_options(
+    method: str,
+    maxiter: int,
+    ftol: float,
+    extra_options: Dict[str, object] | None = None,
+) -> Dict[str, object]:
+    """Build method-compatible options dict for scipy.optimize.minimize (no Unknown option warnings)."""
+    opts: Dict[str, object] = {}
+    if extra_options:
+        opts.update(extra_options)
+    opts.setdefault("maxiter", maxiter)
+    if method in _FTOL_METHODS:
+        opts.setdefault("ftol", ftol)
+    elif method == "trust-constr":
+        opts.setdefault("gtol", ftol)
+        opts.setdefault("xtol", ftol)
+    elif method in {"COBYLA", "COBYQA"}:
+        # COBYLA / COBYQA accept `tol` as a top-level arg or `catol`, not `ftol`
+        opts.pop("ftol", None)
+    return opts
 
 
 def get_initial_bounds(
@@ -56,7 +85,8 @@ def get_warm_start(node: BBNode, problem_data: ProblemData) -> np.ndarray:
 
     # Project to node bounds
     for idx, (lb, ub) in node.var_bounds.items():
-        x0[idx] = np.clip(x0[idx], lb, ub)
+        if lb <= ub:
+            x0[idx] = np.clip(x0[idx], lb, ub)
 
     return x0
 
@@ -68,11 +98,20 @@ def get_scipy_bounds(
     """Get bounds for scipy.optimize.minimize."""
     bounds: List[Tuple[float | None, float | None]] = [(None, None)] * n_vars
 
-    # Apply node-specific bounds for integer variables
     for idx, (lb, ub) in node.var_bounds.items():
-        bounds[idx] = (lb, ub)
+        lo = None if (lb is None or not np.isfinite(lb)) else float(lb)
+        hi = None if (ub is None or not np.isfinite(ub)) else float(ub)
+        bounds[idx] = (lo, hi)
 
     return bounds
+
+
+def bounds_are_feasible(var_bounds: Dict[int, Tuple[float, float]], tol: float = 1e-9) -> bool:
+    """Check that no variable has lb > ub."""
+    for lb, ub in var_bounds.values():
+        if lb is not None and ub is not None and lb > ub + tol:
+            return False
+    return True
 
 
 def get_integer_violations(
@@ -80,17 +119,11 @@ def get_integer_violations(
     int_indices: List[int],
     tol: float,
 ) -> List[Tuple[int, float]]:
-    """Get list of (index, value) for variables violating integrality.
-
-    Note: Discrete set constraints (x ^ [values]) are now reformulated to
-    binary indicator variables during Problem construction. These indicator
-    variables are included in int_indices and handled with standard
-    integrality checking.
-    """
+    """Get list of (index, value) for variables violating integrality."""
     violations = []
 
     for idx in int_indices:
-        val = x[idx]
+        val = float(x[idx])
         frac = abs(val - round(val))
         if frac > tol:
             violations.append((idx, val))
@@ -102,12 +135,7 @@ def round_to_integers(
     x: np.ndarray,
     int_indices: List[int],
 ) -> np.ndarray:
-    """Round integer variables to nearest integers.
-
-    Note: Discrete set constraints (x ^ [values]) are now reformulated to
-    binary indicator variables. These are handled with standard rounding
-    (0 or 1).
-    """
+    """Round integer variables to nearest integers."""
     x_rounded = x.copy()
 
     for idx in int_indices:
@@ -124,30 +152,30 @@ def create_child_nodes(
     parent_x: np.ndarray,
     node_counter: int,
 ) -> Tuple[BBNode, BBNode]:
-    """Create child nodes using standard integer branching.
+    """Create child nodes using standard integer branching and record branch metadata."""
+    current_lb, current_ub = parent.var_bounds.get(branch_idx, (float("-inf"), float("inf")))
 
-    Note: Discrete set constraints (x ^ [values]) are now reformulated to
-    binary indicator variables. These are branched using standard integer
-    branching (floor/ceil).
-    """
-    current_lb, current_ub = parent.var_bounds.get(branch_idx, (-1e8, 1e8))
+    fl = float(np.floor(branch_val))
+    ce = float(np.ceil(branch_val))
 
     # Standard integer branching: left <= floor(val), right >= ceil(val)
     left_bounds = dict(parent.var_bounds)
-    left_bounds[branch_idx] = (current_lb, np.floor(branch_val))
+    left_bounds[branch_idx] = (current_lb, min(current_ub, fl))
 
     right_bounds = dict(parent.var_bounds)
-    right_bounds[branch_idx] = (np.ceil(branch_val), current_ub)
+    right_bounds[branch_idx] = (max(current_lb, ce), current_ub)
 
-    # Use the actual NLP relaxation objective (parent_obj) as the lower bound
-    # This is the correct bound from the parent's NLP solve, not inherited from grandparent
     left_node = BBNode(
-        priority=parent_obj,  # Priority for heap ordering (lower = better for best-first)
+        priority=parent_obj,
         node_id=node_counter,
         depth=parent.depth + 1,
         var_bounds=left_bounds,
         parent_solution=parent_x.copy(),
-        lower_bound=parent_obj,  # Correct: use parent's NLP objective as child's lower bound
+        lower_bound=parent_obj,
+        branch_var=branch_idx,
+        branch_dir=-1,
+        branch_dist=max(0.0, float(branch_val) - fl),
+        parent_obj=parent_obj,
     )
 
     right_node = BBNode(
@@ -157,27 +185,64 @@ def create_child_nodes(
         var_bounds=right_bounds,
         parent_solution=parent_x.copy(),
         lower_bound=parent_obj,
+        branch_var=branch_idx,
+        branch_dir=+1,
+        branch_dist=max(0.0, ce - float(branch_val)),
+        parent_obj=parent_obj,
     )
 
     return left_node, right_node
 
 
+def _make_affine_constraint_dict(
+    cfn_type: str,
+    A: np.ndarray,
+    b: np.ndarray,
+    curvature: Curvature | None,
+) -> Dict:
+    """Create a fast pure-NumPy scipy constraint dict for an affine residual A @ x + b."""
+    A_np = np.asarray(A, dtype=float)
+    b_np = np.asarray(b, dtype=float).ravel()
+    if A_np.ndim == 1:
+        A_np = A_np.reshape(1, -1)
+
+    def affine_fun(x, _A=A_np, _b=b_np):
+        return _A @ np.asarray(x, dtype=float) + _b
+
+    def affine_jac(_x, _A=A_np):
+        return _A
+
+    return {
+        "type": cfn_type,
+        "fun": affine_fun,
+        "jac": affine_jac,
+        "curvature": curvature,
+        "_affine_A": A_np,
+        "_affine_b": b_np,
+    }
+
+
 def build_scipy_constraints(
     problem_data: ProblemData,
+    strip_simple_bounds: bool = True,
 ) -> List[Dict]:
     """Build scipy constraint dictionaries from problem data.
 
-    Note: Discrete set constraints (x ^ [values]) are reformulated to
-    indicator variables during Problem construction. The resulting
-    constraints are standard equality/inequality constraints that are
-    handled here.
+    Optimizations applied:
+    - Strips whole-variable simple bound constraints (already enforced via `bounds`),
+      preventing duplicate active-set constraints and redundant Jacobian calls in SLSQP.
+    - Reuses precomputed `cfn.jac` when present instead of re-wrapping with autograd.
+    - Converts CONSTANT / AFFINE constraints into direct NumPy `A @ x + b` callables
+      with cached constant Jacobians (eliminating Autograd tracing on linear constraints).
+    - Wraps projection constraints (`<-`) with `problem_data.projection_tolerance`.
     """
-    cons = []
+    cons: List[Dict] = []
     if problem_data.constraints is None:
         return cons
 
+    x0 = np.asarray(problem_data.x0, dtype=float)
+
     for i, constraint in enumerate(problem_data.constraints):
-        # "in" constraints should have been reformulated during Problem construction
         if constraint.op == "in":
             raise RuntimeError(
                 f"Unexpected 'in' constraint found: {constraint}. "
@@ -185,15 +250,49 @@ def build_scipy_constraints(
                 "reformulated to indicator variables during Problem construction."
             )
 
-        # Get the corresponding ConstraintFn
+        if strip_simple_bounds and is_simple_bound_constraint(constraint, problem_data):
+            continue
+
         if i < len(problem_data.constraint_fns):
             cfn = problem_data.constraint_fns[i]
+            curvature = cfn.curvature if cfn.curvature is not None else getattr(constraint, "curvature", None)
+
+            if cfn.op == "<-":
+                wrapped_fun = wrap_projection_constraint(
+                    cfn, problem_data.projection_tolerance
+                )
+                cons.append(
+                    {
+                        "type": "ineq",
+                        "fun": wrapped_fun,
+                        "jac": jacobian(wrapped_fun),
+                        "curvature": curvature,
+                    }
+                )
+                continue
+
+            con_jac = cfn.jac if cfn.jac is not None else jacobian(cfn.fun)
+
+            # Fast path for affine / constant constraints: precompute A and b once
+            if curvature in (Curvature.CONSTANT, Curvature.AFFINE):
+                try:
+                    J = np.asarray(con_jac(x0), dtype=float)
+                    r0 = np.asarray(cfn.fun(x0), dtype=float).ravel()
+                    if J.ndim == 1:
+                        J = J.reshape(1, -1)
+                    if J.shape == (len(r0), len(x0)) and np.all(np.isfinite(J)) and np.all(np.isfinite(r0)):
+                        b = r0 - J @ x0
+                        cons.append(_make_affine_constraint_dict(cfn.type, J, b, curvature))
+                        continue
+                except Exception as e:
+                    logger.debug(f"Affine fast-path fallback for constraint {i}: {e}")
+
             cons.append(
                 {
                     "type": cfn.type,
                     "fun": cfn.fun,
-                    "jac": jacobian(cfn.fun),
-                    "curvature": getattr(constraint, "curvature", None),
+                    "jac": con_jac,
+                    "curvature": curvature,
                 }
             )
 
@@ -207,30 +306,11 @@ def remove_redundant_equality_constraints(
     tol: float = DEFAULT_NEAR_ZERO,
 ) -> Tuple[List[Dict], int]:
     """
-    Remove linearly dependent AFFINE equality constraints.
+    Remove linearly dependent AFFINE equality constraints using QR pivoting.
 
     Only processes constraints that are affine (constant Jacobian).
-    Nonlinear equality constraints are never removed since their
-    Jacobian varies with x, making point-wise redundancy checks invalid.
-
-    Uses QR decomposition with column pivoting to identify and remove
-    redundant affine constraints. This prevents singular Jacobian errors
-    in scipy solvers like SLSQP.
-
-    This is common in graph problems where degree constraints are
-    naturally redundant (e.g., sum of in-degrees = sum of out-degrees).
-
-    Args:
-        cons: List of scipy constraint dictionaries (with 'curvature' key)
-        x0: Initial point for Jacobian evaluation
-        verbose: Whether to log information about removed constraints
-        tol: Tolerance for determining linear dependence
-
-    Returns:
-        Tuple of (filtered constraints, number removed)
+    Nonlinear equality constraints are never removed since their Jacobian varies with x.
     """
-    # Separate constraints by type and curvature
-    # Only affine equality constraints are candidates for redundancy removal
     affine_eq_cons = []
     other_cons = []
 
@@ -246,12 +326,11 @@ def remove_redundant_equality_constraints(
     if len(affine_eq_cons) <= 1:
         return cons, 0
 
-    # Build Jacobian matrix for affine equality constraints only
     try:
         jac_rows = []
         eq_indices = []
         for orig_idx, c in affine_eq_cons:
-            jac = c["jac"](x0)
+            jac = np.asarray(c["jac"](x0), dtype=float)
             if jac.ndim == 1:
                 jac = jac.reshape(1, -1)
             for row in jac:
@@ -266,11 +345,8 @@ def remove_redundant_equality_constraints(
         J = np.vstack(jac_rows)
         n_rows = J.shape[0]
 
-        # Use QR decomposition with column pivoting on J^T to find row rank
-        # pivoting=True returns permutation P where P[:rank] are independent rows
         _, R, P = scipy_qr(J.T, pivoting=True)
 
-        # Find rank by counting significant diagonal elements of R
         diag_R = np.abs(np.diag(R))
         max_diag = np.max(diag_R) if len(diag_R) > 0 else 0
         if max_diag > 0:
@@ -279,20 +355,11 @@ def remove_redundant_equality_constraints(
             rank = 0
 
         if rank == n_rows:
-            # All affine equality constraints are independent
             return cons, 0
 
-        # Keep only the first 'rank' rows (those corresponding to
-        # linearly independent constraints)
-        # P gives the permutation - P[:rank] are the indices of independent rows
         keep_row_indices = set(P[:rank])
+        keep_constraint_indices = {eq_indices[row_idx] for row_idx in keep_row_indices}
 
-        # Map back to original constraint indices
-        keep_constraint_indices = set()
-        for row_idx in keep_row_indices:
-            keep_constraint_indices.add(eq_indices[row_idx])
-
-        # Build filtered constraint list: independent affine eq + all others
         filtered_affine_eq = [
             c for orig_idx, c in affine_eq_cons if orig_idx in keep_constraint_indices
         ]
