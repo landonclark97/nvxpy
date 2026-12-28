@@ -2,21 +2,13 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike, expr_curvature
 from ..constants import Curvature as C
+from ..expression import ExprLike
+from .base import Atom
 
 
-class amin(Expr):
-    """Minimum value along an axis.
-
-    amin(x) returns the minimum element of x (scalar if axis=None).
-
-    Curvature rules:
-    - amin(constant) -> constant
-    - amin(affine) -> concave
-    - amin(concave) -> concave
-    - amin(convex) -> unknown
-    """
+class amin(Atom):
+    """Minimum value along an axis (concave for affine/concave arguments)."""
 
     def __init__(self, left: ExprLike, axis: int | None = None) -> None:
         self.axis = axis
@@ -25,31 +17,9 @@ class amin(Expr):
     def __call__(self, x: np.ndarray) -> np.ndarray:
         return np.amin(x, axis=self.axis)
 
-    @property
-    def curvature(self) -> C:
-        arg_cvx = expr_curvature(self.left)
-
-        if arg_cvx == C.CONSTANT:
-            return C.CONSTANT
-
-        if arg_cvx in (C.AFFINE, C.CONCAVE):
-            return C.CONCAVE
-
-        return C.UNKNOWN
+    def _atom_curvature(self, left: C, right: C | None = None) -> C:
+        return C.CONCAVE if left in (C.AFFINE, C.CONCAVE) else C.UNKNOWN
 
     @property
     def shape(self) -> tuple[int, ...]:
-        if self.axis is None:
-            return (1,)
-        arg_shape = (
-            self.left.shape if isinstance(self.left, BaseExpr) else np.shape(self.left)
-        )
-        ndim = len(arg_shape)
-        axis = self.axis if self.axis >= 0 else ndim + self.axis
-        if axis < 0 or axis >= ndim:
-            raise ValueError(
-                f"axis {self.axis} is out of bounds for array of dimension {ndim}"
-            )
-        result = list(arg_shape)
-        result.pop(axis)
-        return tuple(result) if result else (1,)
+        return self._reduced_axis_shape(scalar_shape=(1,))

@@ -2,16 +2,13 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, ExprLike, expr_curvature
 from ..constants import Curvature as C
+from ..expression import ExprLike
+from .base import Atom
 
 
-class trace(Expr):
-    """Sum along the diagonal of a matrix.
-
-    trace(X) returns the sum of diagonal elements.
-    Preserves curvature (affine operation).
-    """
+class trace(Atom):
+    """Sum along the diagonal of a matrix (preserves curvature)."""
 
     def __init__(self, left: ExprLike, offset: int = 0) -> None:
         self.offset = offset
@@ -20,9 +17,8 @@ class trace(Expr):
     def __call__(self, x: np.ndarray) -> np.ndarray:
         return np.trace(x, offset=self.offset)
 
-    @property
-    def curvature(self) -> C:
-        return expr_curvature(self.left)
+    def _atom_curvature(self, left: C, right: C | None = None) -> C:
+        return left
 
     @property
     def shape(self) -> tuple[int, ...]:

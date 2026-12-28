@@ -2,21 +2,13 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, broadcast_shapes, ExprLike, expr_curvature
 from ..constants import Curvature as C
+from ..expression import BaseExpr, ExprLike, broadcast_shapes
+from .base import Atom
 
 
-class maximum(Expr):
-    """Element-wise maximum of two arrays.
-
-    maximum(x, y) is convex (pointwise max of convex functions is convex).
-
-    Curvature rules:
-    - maximum(constant, constant) -> constant
-    - maximum(affine, affine) -> convex
-    - maximum(convex, convex) -> convex
-    - maximum(concave, _) -> unknown
-    """
+class maximum(Atom):
+    """Element-wise maximum of two arrays (convex for constant/affine/convex inputs)."""
 
     def __init__(self, left: ExprLike, right: ExprLike) -> None:
         super().__init__("maximum", left, right)
@@ -24,14 +16,7 @@ class maximum(Expr):
     def __call__(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         return np.maximum(x, y)
 
-    @property
-    def curvature(self) -> C:
-        left = expr_curvature(self.left)
-        right = expr_curvature(self.right)
-
-        if left == C.CONSTANT and right == C.CONSTANT:
-            return C.CONSTANT
-
+    def _atom_curvature(self, left: C, right: C | None = None) -> C:
         if left in (C.CONSTANT, C.AFFINE, C.CONVEX) and right in (
             C.CONSTANT,
             C.AFFINE,

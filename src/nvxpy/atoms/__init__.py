@@ -1,4 +1,5 @@
 __all__ = [
+    "Atom",
     "det",
     "logdet",
     "norm",
@@ -17,6 +18,7 @@ __all__ = [
     "cos",
 ]
 
+from .base import Atom
 from .det import det
 from .logdet import logdet
 from .norm import norm

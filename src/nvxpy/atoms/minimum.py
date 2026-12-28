@@ -2,21 +2,13 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, broadcast_shapes, ExprLike, expr_curvature
 from ..constants import Curvature as C
+from ..expression import BaseExpr, ExprLike, broadcast_shapes
+from .base import Atom
 
 
-class minimum(Expr):
-    """Element-wise minimum of two arrays.
-
-    minimum(x, y) is concave (pointwise min of concave functions is concave).
-
-    Curvature rules:
-    - minimum(constant, constant) -> constant
-    - minimum(affine, affine) -> concave
-    - minimum(concave, concave) -> concave
-    - minimum(convex, _) -> unknown
-    """
+class minimum(Atom):
+    """Element-wise minimum of two arrays (concave for constant/affine/concave inputs)."""
 
     def __init__(self, left: ExprLike, right: ExprLike) -> None:
         super().__init__("minimum", left, right)
@@ -24,14 +16,7 @@ class minimum(Expr):
     def __call__(self, x: np.ndarray, y: np.ndarray) -> np.ndarray:
         return np.minimum(x, y)
 
-    @property
-    def curvature(self) -> C:
-        left = expr_curvature(self.left)
-        right = expr_curvature(self.right)
-
-        if left == C.CONSTANT and right == C.CONSTANT:
-            return C.CONSTANT
-
+    def _atom_curvature(self, left: C, right: C | None = None) -> C:
         if left in (C.CONSTANT, C.AFFINE, C.CONCAVE) and right in (
             C.CONSTANT,
             C.AFFINE,
