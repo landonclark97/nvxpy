@@ -308,9 +308,13 @@ class TestAtomCurvature:
         expr = norm(x, ord="nuc")
         assert expr.curvature == C.CONVEX
 
-        # norm of constant should be CONVEX
+        # norm of constant should be CONSTANT
         expr = norm(5)
-        assert expr.curvature == C.CONVEX
+        assert expr.curvature == C.CONSTANT
+
+        # norm(CONVEX) is UNKNOWN without nonnegativity sign analysis (e.g. |x^2 - 1|)
+        expr = norm(x**2 - 1)
+        assert expr.curvature == C.UNKNOWN
 
     def test_maximum_curvature(self):
         """Test maximum curvature rules."""
@@ -396,9 +400,9 @@ class TestAtomCurvature:
         expr = det(x)
         assert expr.curvature == C.UNKNOWN
 
-        # det of constant also UNKNOWN
+        # det of constant is CONSTANT
         expr = det(5)
-        assert expr.curvature == C.UNKNOWN
+        assert expr.curvature == C.CONSTANT
 
     def test_logdet_curvature(self):
         """Test log determinant curvature."""
@@ -408,9 +412,9 @@ class TestAtomCurvature:
         expr = logdet(x)
         assert expr.curvature == C.UNKNOWN
 
-        # logdet of constant also UNKNOWN
+        # logdet of constant is CONSTANT
         expr = logdet(5)
-        assert expr.curvature == C.UNKNOWN
+        assert expr.curvature == C.CONSTANT
 
     def test_polar_curvature(self):
         """Test polar decomposition curvature."""
@@ -559,6 +563,48 @@ class TestCurvatureEdgeCases:
         # Indexing preserves curvature
         expr = X[0, 0]
         assert expr.curvature == X.curvature
+
+    def test_constant_folding_and_constraint_curvature(self):
+        """Regression tests for constant curvature and constraint curvature rules."""
+        from nvxpy.atoms import cos, sin
+        from nvxpy.atoms.polar import PolarDecomposition
+        from nvxpy.constraint import Constraint
+        from nvxpy.sets.special_orthogonal import SO
+
+        x = Variable(shape=(2,))
+        X = Variable(shape=(2, 2))
+        A = np.eye(2)
+
+        # Constant operations stay CONSTANT
+        assert (sum(A) ** 2).curvature == C.CONSTANT
+        assert (sum(A) * 2).curvature == C.CONSTANT
+        assert cos(5).curvature == C.CONSTANT
+        assert sin(5).curvature == C.CONSTANT
+        assert PolarDecomposition(A).curvature == C.CONSTANT
+
+        # Constant matmul is CONSTANT
+        from nvxpy.expression import Expr
+
+        assert Expr("matmul", A, A).curvature == C.CONSTANT
+
+        # Nonlinear equalities must NEVER be CONVEX regardless of operand order
+        assert Constraint(x[0] ** 2, "==", 1).curvature == C.UNKNOWN
+        assert Constraint(1, "==", x[0] ** 2).curvature == C.UNKNOWN
+        assert Constraint(x[0] + x[1], "==", 1).curvature == C.AFFINE
+
+        # Inequalities: convex <= affine is CONVEX, affine <= convex is UNKNOWN
+        assert Constraint(x[0] ** 2, "<=", 1).curvature == C.CONVEX
+        assert Constraint(1, ">=", x[0] ** 2).curvature == C.CONVEX
+        assert Constraint(x[0] ** 2, ">=", 1).curvature == C.UNKNOWN
+
+        # LMIs (>> / <<) are convex only when affine
+        assert Constraint(X, ">>", A).curvature == C.AFFINE
+        assert Constraint(X**2, ">>", A).curvature == C.UNKNOWN
+        assert Constraint(A, ">>", X**2).curvature == C.UNKNOWN
+
+        # Projection constraints (<-) return UNKNOWN without crashing
+        assert Constraint(X, "<-", SO(2)).curvature == C.UNKNOWN
+        assert Constraint(X, "<-", PolarDecomposition(X)).curvature == C.UNKNOWN
 
 
 if __name__ == "__main__":

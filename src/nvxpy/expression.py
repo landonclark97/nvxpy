@@ -133,6 +133,24 @@ class BaseExpr:
         return other.constrain(self)
 
 
+def expr_curvature(obj) -> C:
+    """Return the curvature of any Expr, Variable, sequence of expressions, or constant."""
+    if isinstance(obj, BaseExpr):
+        return obj.curvature
+    if isinstance(obj, (list, tuple)):
+        curvs = {expr_curvature(item) for item in obj}
+        if not curvs or curvs <= {C.CONSTANT}:
+            return C.CONSTANT
+        if curvs <= {C.CONSTANT, C.AFFINE}:
+            return C.AFFINE
+        if curvs <= {C.CONSTANT, C.AFFINE, C.CONVEX}:
+            return C.CONVEX
+        if curvs <= {C.CONSTANT, C.AFFINE, C.CONCAVE}:
+            return C.CONCAVE
+        return C.UNKNOWN
+    return C.CONSTANT
+
+
 class Expr(BaseExpr):
     """An expression node in the computation graph.
 
@@ -173,8 +191,6 @@ class Expr(BaseExpr):
 
     @property
     def curvature(self):
-        from .variable import Variable
-
         def negate_curvature(conv):
             if conv == C.CONVEX:
                 return C.CONCAVE
@@ -183,23 +199,15 @@ class Expr(BaseExpr):
             else:
                 return conv
 
-        if isinstance(self.left, Expr) or isinstance(self.left, Variable):
-            left = self.left.curvature
-            if left == C.CONSTANT:
-                left_val = self.left.value
-        else:
-            left = C.CONSTANT
-            left_val = self.left
-        if isinstance(self.right, Expr) or isinstance(self.right, Variable):
-            right = self.right.curvature
-            if right == C.CONSTANT:
-                right_val = self.right.value
-        elif self.right is not None:
-            right = C.CONSTANT
-            right_val = self.right
-        else:
-            right = None
-            right_val = None
+        def get_const_val(obj):
+            return obj.value if isinstance(obj, BaseExpr) else obj
+
+        left = expr_curvature(self.left)
+        right = expr_curvature(self.right) if self.right is not None else None
+
+        # Any deterministic operation on constants is constant
+        if left == C.CONSTANT and (right is None or right == C.CONSTANT):
+            return C.CONSTANT
 
         if self.op in ("add", "sub"):
             if self.op == "sub":
@@ -217,7 +225,7 @@ class Expr(BaseExpr):
             if left == C.CONSTANT:
                 if right in (C.CONSTANT, C.AFFINE):
                     return right
-                arr = np.asarray(left_val)
+                arr = np.asarray(get_const_val(self.left))
                 if np.all(arr >= 0):
                     return right
                 elif np.all(arr <= 0):
@@ -225,7 +233,7 @@ class Expr(BaseExpr):
             elif right == C.CONSTANT:
                 if left in (C.CONSTANT, C.AFFINE):
                     return left
-                arr = np.asarray(right_val)
+                arr = np.asarray(get_const_val(self.right))
                 if np.all(arr >= 0):
                     return left
                 elif np.all(arr <= 0):
@@ -236,7 +244,7 @@ class Expr(BaseExpr):
             if right == C.CONSTANT:
                 if left in (C.CONSTANT, C.AFFINE):
                     return left
-                arr = np.asarray(right_val)
+                arr = np.asarray(get_const_val(self.right))
                 if np.all(arr >= 0):
                     return left
                 elif np.all(arr <= 0):
@@ -245,6 +253,7 @@ class Expr(BaseExpr):
 
         elif self.op == "pow":
             if right == C.CONSTANT:
+                right_val = get_const_val(self.right)
                 exp = float(right_val) if hasattr(right_val, "__float__") else right_val
                 is_integer = isinstance(exp, int) or (
                     isinstance(exp, float) and exp.is_integer()
@@ -259,10 +268,9 @@ class Expr(BaseExpr):
                 if exp < 0:
                     return C.UNKNOWN
 
-                # Even integer powers of affine/constant expressions are convex
-                # (x**2 is convex regardless of sign of x)
+                # Even integer powers of affine expressions are convex regardless of sign
                 if is_integer and int(exp) % 2 == 0 and int(exp) >= 2:
-                    if left in (C.AFFINE, C.CONSTANT):
+                    if left == C.AFFINE:
                         return C.CONVEX
 
                 return C.UNKNOWN
@@ -273,20 +281,13 @@ class Expr(BaseExpr):
             return negate_curvature(left)
 
         elif self.op == "matmul":
-            if left == C.AFFINE and right == C.CONSTANT:
+            if (left == C.AFFINE and right == C.CONSTANT) or (
+                left == C.CONSTANT and right == C.AFFINE
+            ):
                 return C.AFFINE
-            elif left == C.CONSTANT and right == C.AFFINE:
-                return C.AFFINE
-            else:
-                return C.UNKNOWN
+            return C.UNKNOWN
 
-        elif self.op == "getitem":
-            return left
-
-        elif self.op == "transpose":
-            return left
-
-        elif self.op == "flatten":
+        elif self.op in ("getitem", "transpose", "flatten"):
             return left
 
         raise NotImplementedError(f"Curvature of Expr: {self.op} is not implemented")

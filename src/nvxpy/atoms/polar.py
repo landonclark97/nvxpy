@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike
+from ..expression import Expr, BaseExpr, ExprLike, expr_curvature
 from ..overrides import svd
 from ..constants import Curvature as C
 
@@ -36,7 +36,7 @@ class PolarDecomposition(Expr):
 
     @property
     def curvature(self) -> C:
-        return C.UNKNOWN
+        return C.CONSTANT if expr_curvature(self.left) == C.CONSTANT else C.UNKNOWN
 
     @property
     def shape(self) -> tuple[int, ...]:

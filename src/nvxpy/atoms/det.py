@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, ExprLike
+from ..expression import Expr, ExprLike, expr_curvature
 from ..constants import Curvature as C
 
 
@@ -21,7 +21,7 @@ class det(Expr):
 
     @property
     def curvature(self) -> C:
-        return C.UNKNOWN
+        return C.CONSTANT if expr_curvature(self.left) == C.CONSTANT else C.UNKNOWN
 
     @property
     def shape(self) -> tuple[int, ...]:

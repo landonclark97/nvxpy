@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, broadcast_shapes, ExprLike
+from ..expression import Expr, BaseExpr, broadcast_shapes, ExprLike, expr_curvature
 from ..constants import Curvature as C
 
 
@@ -26,25 +26,17 @@ class minimum(Expr):
 
     @property
     def curvature(self) -> C:
-        if isinstance(self.left, BaseExpr):
-            left = self.left.curvature
-        else:
-            left = C.CONSTANT
-
-        if isinstance(self.right, BaseExpr):
-            right = self.right.curvature
-        else:
-            right = C.CONSTANT
+        left = expr_curvature(self.left)
+        right = expr_curvature(self.right)
 
         if left == C.CONSTANT and right == C.CONSTANT:
             return C.CONSTANT
 
-        if left == C.CONSTANT:
-            left = C.AFFINE
-        if right == C.CONSTANT:
-            right = C.AFFINE
-
-        if left in (C.CONCAVE, C.AFFINE) and right in (C.CONCAVE, C.AFFINE):
+        if left in (C.CONSTANT, C.AFFINE, C.CONCAVE) and right in (
+            C.CONSTANT,
+            C.AFFINE,
+            C.CONCAVE,
+        ):
             return C.CONCAVE
         return C.UNKNOWN
 

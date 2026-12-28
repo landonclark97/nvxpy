@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike
+from ..expression import Expr, BaseExpr, ExprLike, expr_curvature
 from ..constants import Curvature as C
 
 
@@ -22,24 +22,7 @@ class sum(Expr):
 
     @property
     def curvature(self) -> C:
-        arg = self.left
-        if isinstance(arg, BaseExpr):
-            return arg.curvature
-        if isinstance(arg, (list, tuple)):
-            curvs = {
-                item.curvature if isinstance(item, BaseExpr) else C.CONSTANT
-                for item in arg
-            }
-            if not curvs or curvs <= {C.CONSTANT}:
-                return C.CONSTANT
-            if curvs <= {C.CONSTANT, C.AFFINE}:
-                return C.AFFINE
-            if curvs <= {C.CONSTANT, C.AFFINE, C.CONVEX}:
-                return C.CONVEX
-            if curvs <= {C.CONSTANT, C.AFFINE, C.CONCAVE}:
-                return C.CONCAVE
-            return C.UNKNOWN
-        return C.CONSTANT
+        return expr_curvature(self.left)
 
     @property
     def shape(self) -> tuple[int, ...]:

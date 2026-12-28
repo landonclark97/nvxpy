@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike
+from ..expression import Expr, BaseExpr, ExprLike, expr_curvature
 from ..constants import Curvature as C, EPSILON
 
 
@@ -57,27 +57,26 @@ class norm(Expr):
 
     @property
     def curvature(self) -> C:
-        arg = self.left
-        arg_cvx = arg.curvature if isinstance(arg, BaseExpr) else C.CONSTANT
+        arg_cvx = expr_curvature(self.left)
 
         if arg_cvx == C.CONSTANT:
-            arg_cvx = C.AFFINE
+            return C.CONSTANT
 
         o = self.ord
         is_convex_ord = False
 
         if o is None:
             is_convex_ord = True
-
         elif isinstance(o, (int, float)):
             if o >= 1 or np.isposinf(o):
                 is_convex_ord = True
-
         elif isinstance(o, str):
             if o in ("fro", "nuc"):
                 is_convex_ord = True
 
-        if is_convex_ord and arg_cvx in (C.AFFINE, C.CONVEX):
+        # Norm is not globally monotone on R^n, so without nonnegativity sign analysis
+        # norm(arg) is only guaranteed convex for affine arguments.
+        if is_convex_ord and arg_cvx == C.AFFINE:
             return C.CONVEX
 
         return C.UNKNOWN

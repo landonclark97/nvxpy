@@ -36,14 +36,17 @@ class Constraint:
 
     @property
     def curvature(self):
-        # Discrete set membership constraints are non-convex
-        if self.op == "in":
+        # Discrete set membership and projection constraints are non-convex in general
+        if self.op in ("in", "<-"):
             return C.UNKNOWN
 
-        res = (
-            self.right - self.left
-            if self.op in [">=", "==", ">>", "<-"]
-            else self.left - self.right
-        )
-        curvature = res.curvature
-        return curvature if curvature in (C.CONSTANT, C.AFFINE, C.CONVEX) else C.UNKNOWN
+        # Equalities and LMIs (>> / <<) are convex only when affine (or constant)
+        if self.op in ("==", ">>", "<<"):
+            res = self.left - self.right
+            curv = res.curvature
+            return curv if curv in (C.CONSTANT, C.AFFINE) else C.UNKNOWN
+
+        # Scalar/vector inequalities: convex when (left - right) <= 0 is convex
+        res = self.right - self.left if self.op == ">=" else self.left - self.right
+        curv = res.curvature
+        return curv if curv in (C.CONSTANT, C.AFFINE, C.CONVEX) else C.UNKNOWN

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike
+from ..expression import Expr, ExprLike, expr_curvature
 from ..constants import Curvature as C
 
 
@@ -22,10 +22,7 @@ class trace(Expr):
 
     @property
     def curvature(self) -> C:
-        arg = self.left
-        arg_curv = arg.curvature if isinstance(arg, BaseExpr) else C.CONSTANT
-
-        return arg_curv
+        return expr_curvature(self.left)
 
     @property
     def shape(self) -> tuple[int, ...]:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import autograd.numpy as np
 
-from ..expression import Expr, BaseExpr, ExprLike
+from ..expression import Expr, BaseExpr, ExprLike, expr_curvature
 from ..constants import Curvature as C
 
 
@@ -27,8 +27,7 @@ class amin(Expr):
 
     @property
     def curvature(self) -> C:
-        arg = self.left
-        arg_cvx = arg.curvature if isinstance(arg, BaseExpr) else C.CONSTANT
+        arg_cvx = expr_curvature(self.left)
 
         if arg_cvx == C.CONSTANT:
             return C.CONSTANT
